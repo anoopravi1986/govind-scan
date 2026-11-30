@@ -55,7 +55,11 @@ import { PassShareComponent } from './pass-share.component';
               <table class="tbl compact">
                 <tbody>
                   @for (s of d.scans; track s.n) {
-                    <tr><td>Scan {{ s.n }}</td><td>{{ fmtDateTime(s.at, d.timezone) }}</td></tr>
+                    <tr>
+                      <td>Scan {{ s.n }}</td>
+                      <td>{{ fmtDateTime(s.at, d.timezone) }}</td>
+                      <td class="who-cell">{{ s.checkpoint || s.device || '—' }}<small>{{ [s.checkpoint ? s.device : null, s.by].filter(truthy).join(' · ') }}</small></td>
+                    </tr>
                   }
                 </tbody>
               </table>
@@ -73,6 +77,7 @@ export class VisitTableComponent {
   emptyText = input('No visits.');
   fmtDate = fmtDate;
   fmtDateTime = fmtDateTime;
+  truthy = (x: unknown) => !!x;
 
   selected = signal<Visit | null>(null);
   detail = signal<VisitDetail | null>(null);

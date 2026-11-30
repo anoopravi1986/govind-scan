@@ -1,6 +1,6 @@
 import type { Config, Context } from '@netlify/functions';
 import { MongoClient, ObjectId, type Db } from 'mongodb';
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 
 /* ------------------------------------------------------------------ *
  *  Environment
@@ -16,6 +16,10 @@ const env = (k: string) => (globalThis as any).Netlify?.env?.get(k) ?? process.e
 const DUPLICATE_WINDOW_MS = 30_000; // ignore repeat scans within 30 s (page refresh / double scan)
 const TOKEN_TTL_S = 7 * 24 * 3600;
 const DEFAULT_TZ = 'Asia/Kolkata';
+const PAIRING_TTL_MS = 10 * 60_000; // pairing code / QR valid for 10 minutes
+const UNLOCK_IDLE_MS = 30 * 60_000; // PIN unlock lasts 30 min after the last scan
+const PIN_MAX_FAILS = 5;
+const PIN_LOCKOUT_MS = 15 * 60_000;
 
 /* ----------------------------- types ------------------------------ */
 
@@ -29,7 +33,39 @@ interface UserDoc {
   createdAt: Date;
   createdBy?: string;
 }
-interface Scan { at: Date }
+interface Scan {
+  at: Date;
+  deviceId?: string;
+  device?: string;
+  checkpoint?: string;
+  by?: string;
+}
+interface DeviceDoc {
+  _id: ObjectId;
+  name: string;
+  checkpoint: string;
+  assignedTo: string;
+  tokenHash: string;
+  pairedBy: { name: string; username: string };
+  pairedAt: Date;
+  lastUsedAt: Date | null;
+  scanCount: number;
+  pinFails: number;
+  lockedUntil: Date | null;
+  unlockedUntil: Date | null;
+  unlockedPinVersion: number | null;
+}
+interface PairingDoc {
+  _id: string; // the pairing code
+  name: string;
+  checkpoint: string;
+  assignedTo: string;
+  createdBy: { name: string; username: string };
+  createdAt: Date;
+  expiresAt: Date;
+  usedAt?: Date;
+  deviceId?: string;
+}
 interface VisitDoc {
   _id: string;
   name: string;
@@ -46,6 +82,9 @@ interface SettingsDoc {
   maxScans: number | null;
   validityHours: number | null;
   timezone: string;
+  pinEnabled?: boolean;
+  pinHash?: string | null;
+  pinVersion?: number;
   updatedAt?: Date;
   updatedBy?: string;
 }
@@ -66,6 +105,7 @@ function getDb(): Promise<Db> {
           db.collection('users').createIndex({ username: 1 }, { unique: true }),
           db.collection('visits').createIndex({ date: 1, createdAt: 1 }),
           db.collection('visits').createIndex({ name: 1 }),
+          db.collection('devices').createIndex({ tokenHash: 1 }, { unique: true }),
         ]);
         await ensureSuperAdmin(db);
         return db;
@@ -82,6 +122,8 @@ const users = (db: Db) => db.collection<UserDoc>('users');
 const visits = (db: Db) => db.collection<VisitDoc>('visits');
 const settingsCol = (db: Db) => db.collection<SettingsDoc>('settings');
 const counters = (db: Db) => db.collection<{ _id: string; seq: number }>('counters');
+const devices = (db: Db) => db.collection<DeviceDoc>('devices');
+const pairings = (db: Db) => db.collection<PairingDoc>('pairings');
 
 async function ensureSuperAdmin(db: Db) {
   const existing = await users(db).findOne({ role: 'superadmin' });
@@ -107,7 +149,7 @@ async function ensureSuperAdmin(db: Db) {
 
 async function getSettings(db: Db): Promise<SettingsDoc> {
   const s = await settingsCol(db).findOne({ _id: 'global' });
-  return s ?? { _id: 'global', maxScans: null, validityHours: null, timezone: DEFAULT_TZ };
+  return { _id: 'global', maxScans: null, validityHours: null, timezone: DEFAULT_TZ, pinEnabled: false, pinHash: null, pinVersion: 0, ...(s ?? {}) };
 }
 
 /* ---------------------------- crypto ------------------------------ */
@@ -192,7 +234,8 @@ function endOfDay(date: string, tz: string): number {
 
 class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+  code?: string;
+  constructor(status: number, message: string, code?: string) { super(message); this.status = status; this.code = code; }
 }
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -229,6 +272,47 @@ function visitSummary(v: VisitDoc & { scanCount?: number }) {
   };
 }
 
+/* ----------------------------- devices ----------------------------- */
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const newPairCode = () => Array.from({ length: 8 }, () => PAIR_ALPHABET[randomInt(PAIR_ALPHABET.length)]).join('');
+const normCode = (c: unknown) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+function publicDevice(d: DeviceDoc) {
+  return {
+    id: d._id.toHexString(), name: d.name, checkpoint: d.checkpoint, assignedTo: d.assignedTo,
+    pairedBy: d.pairedBy, pairedAt: d.pairedAt, lastUsedAt: d.lastUsedAt, scanCount: d.scanCount,
+    lockedUntil: d.lockedUntil && d.lockedUntil.getTime() > Date.now() ? d.lockedUntil : null,
+  };
+}
+
+/** The paired device making this request (X-Device-Token header). */
+async function requireDevice(db: Db, req: Request): Promise<DeviceDoc> {
+  const token = req.headers.get('x-device-token') || '';
+  const d = token ? await devices(db).findOne({ tokenHash: sha256(token) }) : null;
+  if (!d) throw new HttpError(401, 'This device is not authorized to scan. Ask an admin to pair it.', 'device_unpaired');
+  return d;
+}
+
+function deviceLockState(d: DeviceDoc, s: SettingsDoc, now = Date.now()) {
+  const pinRequired = !!(s.pinEnabled && s.pinHash);
+  const lockedOut = !!(d.lockedUntil && d.lockedUntil.getTime() > now);
+  const unlocked = !pinRequired || (
+    !!d.unlockedUntil && d.unlockedUntil.getTime() > now && d.unlockedPinVersion === (s.pinVersion ?? 0)
+  );
+  return { pinRequired, lockedOut, unlocked };
+}
+
+/** A paired device that is allowed to scan right now (PIN unlocked if PIN is on). */
+async function requireReadyDevice(db: Db, req: Request, s: SettingsDoc): Promise<DeviceDoc> {
+  const d = await requireDevice(db, req);
+  const st = deviceLockState(d, s);
+  if (st.lockedOut) throw new HttpError(423, 'Too many wrong PIN attempts. Try again later.', 'pin_locked_out');
+  if (!st.unlocked) throw new HttpError(423, 'Enter the checkpoint PIN to unlock scanning.', 'pin_required');
+  return d;
+}
+
 /* ------------------------- pass / scan logic ----------------------- */
 
 type PassState = 'not_yet' | 'active' | 'expired' | 'completed';
@@ -248,13 +332,15 @@ function evaluate(v: VisitDoc, s: SettingsDoc, now = Date.now()) {
   return { state, windowEnd, today };
 }
 
+const scanRow = (x: Scan, i: number) => ({ n: i + 1, at: x.at, device: x.device ?? null, checkpoint: x.checkpoint ?? null, by: x.by ?? null });
+
 function passView(v: VisitDoc, s: SettingsDoc, result: 'recorded' | 'duplicate' | 'rejected' | 'viewed') {
   const { state, windowEnd } = evaluate(v, s);
   return {
     result,
     state,
     visit: { name: v.name, guests: v.guests, date: v.date },
-    scans: v.scans.map((x, i) => ({ n: i + 1, at: x.at })),
+    scans: v.scans.map(scanRow),
     maxScans: s.maxScans,
     validityHours: s.validityHours,
     windowEnd: new Date(windowEnd).toISOString(),
@@ -263,8 +349,7 @@ function passView(v: VisitDoc, s: SettingsDoc, result: 'recorded' | 'duplicate' 
   };
 }
 
-async function recordScan(db: Db, id: string) {
-  const s = await getSettings(db);
+async function recordScan(db: Db, id: string, s: SettingsDoc, d: DeviceDoc) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const v = await visits(db).findOne({ _id: id });
     if (!v) throw new HttpError(404, 'This QR code is not valid');
@@ -278,10 +363,16 @@ async function recordScan(db: Db, id: string) {
     const n = v.scans.length;
     const res = await visits(db).findOneAndUpdate(
       { _id: id, [`scans.${n}`]: { $exists: false } } as any,
-      { $push: { scans: { at: new Date(now) } } },
+      { $push: { scans: { at: new Date(now), deviceId: d._id.toHexString(), device: d.name, checkpoint: d.checkpoint, by: d.assignedTo } } },
       { returnDocument: 'after' },
     );
-    if (res) return passView(res, s, 'recorded');
+    if (res) {
+      await devices(db).updateOne(
+        { _id: d._id },
+        { $set: { lastUsedAt: new Date(now), ...(s.pinEnabled ? { unlockedUntil: new Date(now + UNLOCK_IDLE_MS) } : {}) }, $inc: { scanCount: 1 } },
+      );
+      return passView(res, s, 'recorded');
+    }
   }
   throw new HttpError(409, 'Busy, please scan again');
 }
@@ -298,13 +389,73 @@ async function route(req: Request): Promise<Response> {
 
   const db = await getDb();
 
-  /* ---- public: scanning ---- */
+  /* ---- scanning: paired (and PIN-unlocked) devices only ---- */
   if (a === 'scan' && b) {
-    if (m === 'POST') return json(await recordScan(db, b));
+    const s = await getSettings(db);
+    const d = await requireReadyDevice(db, req, s);
+    if (m === 'POST') return json(await recordScan(db, b, s, d));
     if (m === 'GET') {
       const v = await visits(db).findOne({ _id: b });
       if (!v) throw new HttpError(404, 'This QR code is not valid');
-      return json(passView(v, await getSettings(db), 'viewed'));
+      return json(passView(v, s, 'viewed'));
+    }
+  }
+
+  /* ---- the scanning device itself ---- */
+  if (a === 'device') {
+    // Pair this browser using a code / pairing QR created by an admin.
+    if (b === 'pair' && m === 'POST') {
+      const { code } = await body(req);
+      const now = new Date();
+      const p = await pairings(db).findOneAndUpdate(
+        { _id: normCode(code), usedAt: { $exists: false }, expiresAt: { $gt: now } } as any,
+        { $set: { usedAt: now } },
+        { returnDocument: 'after' },
+      );
+      if (!p) throw new HttpError(400, 'This pairing code is wrong, already used or expired. Ask an admin for a new one.');
+      const token = randomBytes(32).toString('base64url');
+      const dev: DeviceDoc = {
+        _id: new ObjectId(), name: p.name, checkpoint: p.checkpoint, assignedTo: p.assignedTo,
+        tokenHash: sha256(token), pairedBy: p.createdBy, pairedAt: now, lastUsedAt: null, scanCount: 0,
+        pinFails: 0, lockedUntil: null, unlockedUntil: null, unlockedPinVersion: null,
+      };
+      await devices(db).insertOne(dev);
+      await pairings(db).updateOne({ _id: p._id }, { $set: { deviceId: dev._id.toHexString() } });
+      return json({ deviceToken: token, device: publicDevice(dev) }, 201);
+    }
+    const d = await requireDevice(db, req);
+    const s = await getSettings(db);
+    if (b === 'me' && m === 'GET') {
+      const st = deviceLockState(d, s);
+      return json({
+        device: publicDevice(d), ...st,
+        unlockedUntil: st.pinRequired && st.unlocked ? d.unlockedUntil : null,
+        timezone: s.timezone,
+      });
+    }
+    if (b === 'unlock' && m === 'POST') {
+      const st = deviceLockState(d, s);
+      if (!st.pinRequired) return json({ ok: true });
+      if (st.lockedOut) throw new HttpError(423, 'Too many wrong PIN attempts. Try again later.', 'pin_locked_out');
+      const { pin } = await body(req);
+      if (!verifyPassword(String(pin || ''), s.pinHash!)) {
+        const fails = (d.pinFails || 0) + 1;
+        const lock = fails >= PIN_MAX_FAILS;
+        await devices(db).updateOne({ _id: d._id }, {
+          $set: lock ? { pinFails: 0, lockedUntil: new Date(Date.now() + PIN_LOCKOUT_MS) } : { pinFails: fails },
+        });
+        if (lock) throw new HttpError(423, `Too many wrong PIN attempts. This device is locked for ${PIN_LOCKOUT_MS / 60000} minutes.`, 'pin_locked_out');
+        throw new HttpError(400, `Wrong PIN. ${PIN_MAX_FAILS - fails} attempt(s) left.`, 'pin_wrong');
+      }
+      const until = new Date(Date.now() + UNLOCK_IDLE_MS);
+      await devices(db).updateOne({ _id: d._id }, {
+        $set: { pinFails: 0, lockedUntil: null, unlockedUntil: until, unlockedPinVersion: s.pinVersion ?? 0, lastUsedAt: new Date() },
+      });
+      return json({ ok: true, unlockedUntil: until });
+    }
+    if (b === 'lock' && m === 'POST') {
+      await devices(db).updateOne({ _id: d._id }, { $set: { unlockedUntil: null } });
+      return json({ ok: true });
     }
   }
 
@@ -333,7 +484,10 @@ async function route(req: Request): Promise<Response> {
       await requireUser(db, req);
       const s = await getSettings(db);
       const today = dateIn(s.timezone);
-      return json({ maxScans: s.maxScans, validityHours: s.validityHours, timezone: s.timezone, today, tomorrow: addDays(today, 1) });
+      return json({
+        maxScans: s.maxScans, validityHours: s.validityHours, timezone: s.timezone, today, tomorrow: addDays(today, 1),
+        pinEnabled: !!s.pinEnabled, pinSet: !!s.pinHash,
+      });
     }
     if (m === 'PUT') {
       const me = await requireUser(db, req, 'superadmin');
@@ -346,13 +500,21 @@ async function route(req: Request): Promise<Response> {
       };
       const timezone = String(inp.timezone || DEFAULT_TZ);
       if (!isValidTz(timezone)) throw new HttpError(400, 'Unknown timezone');
-      const doc = {
+      const current = await getSettings(db);
+      const doc: Partial<SettingsDoc> = {
         maxScans: num(inp.maxScans, 'Number of scans', true),
         validityHours: num(inp.validityHours, 'Validity hours', false),
-        timezone, updatedAt: new Date(), updatedBy: me.username,
+        timezone, pinEnabled: !!inp.pinEnabled, updatedAt: new Date(), updatedBy: me.username,
       };
+      const newPin = String(inp.pin ?? '').trim();
+      if (newPin) {
+        if (!/^\d{4,8}$/.test(newPin)) throw new HttpError(400, 'Checkpoint PIN must be 4 to 8 digits');
+        doc.pinHash = hashPassword(newPin);
+        doc.pinVersion = (current.pinVersion ?? 0) + 1; // every device must enter the new PIN
+      }
+      if (doc.pinEnabled && !doc.pinHash && !current.pinHash) throw new HttpError(400, 'Set a checkpoint PIN before turning it on');
       await settingsCol(db).updateOne({ _id: 'global' }, { $set: doc }, { upsert: true });
-      return json({ ...doc });
+      return json({ maxScans: doc.maxScans, validityHours: doc.validityHours, timezone, pinEnabled: doc.pinEnabled, pinSet: !!(doc.pinHash || current.pinHash) });
     }
   }
 
@@ -389,6 +551,58 @@ async function route(req: Request): Promise<Response> {
         const { password } = await body(req);
         if (String(password || '').length < 6) throw new HttpError(400, 'Password must be at least 6 characters');
         await users(db).updateOne({ _id: target._id }, { $set: { passwordHash: hashPassword(password) } });
+        return json({ ok: true });
+      }
+    }
+  }
+
+  /* ---- devices: admins and super admin ---- */
+  if (a === 'devices') {
+    const me = await requireUser(db, req);
+    if (!b && m === 'GET') {
+      const list = await devices(db).find().sort({ pairedAt: -1 }).toArray();
+      return json(list.map(publicDevice));
+    }
+    if (b === 'pairings' && !c && m === 'POST') {
+      const inp = await body(req);
+      const name = String(inp.name || '').trim().slice(0, 60);
+      if (!name) throw new HttpError(400, 'Give the device a name, e.g. "Main Gate – Phone 1"');
+      const doc: PairingDoc = {
+        _id: newPairCode(), name,
+        checkpoint: String(inp.checkpoint || '').trim().slice(0, 60),
+        assignedTo: String(inp.assignedTo || '').trim().slice(0, 60),
+        createdBy: { name: me.name, username: me.username },
+        createdAt: new Date(), expiresAt: new Date(Date.now() + PAIRING_TTL_MS),
+      };
+      await pairings(db).insertOne(doc);
+      return json({ code: doc._id, expiresAt: doc.expiresAt }, 201);
+    }
+    if (b === 'pairings' && c && m === 'GET') {
+      const p = await pairings(db).findOne({ _id: normCode(c) });
+      if (!p) throw new HttpError(404, 'Pairing not found');
+      const dev = p.deviceId ? await devices(db).findOne({ _id: new ObjectId(p.deviceId) }) : null;
+      return json({ used: !!p.usedAt, expired: !p.usedAt && p.expiresAt.getTime() < Date.now(), device: dev ? publicDevice(dev) : null });
+    }
+    if (b && ObjectId.isValid(b)) {
+      const _id = new ObjectId(b);
+      const dev = await devices(db).findOne({ _id });
+      if (!dev) throw new HttpError(404, 'Device not found');
+      if (!c && m === 'DELETE') {
+        await devices(db).deleteOne({ _id });
+        return json({ ok: true });
+      }
+      if (!c && m === 'PUT') {
+        const inp = await body(req);
+        const name = String(inp.name ?? dev.name).trim().slice(0, 60);
+        if (!name) throw new HttpError(400, 'Device name is required');
+        await devices(db).updateOne({ _id }, { $set: {
+          name, checkpoint: String(inp.checkpoint ?? dev.checkpoint).trim().slice(0, 60),
+          assignedTo: String(inp.assignedTo ?? dev.assignedTo).trim().slice(0, 60),
+        } });
+        return json(publicDevice((await devices(db).findOne({ _id }))!));
+      }
+      if (c === 'unblock' && m === 'POST') {
+        await devices(db).updateOne({ _id }, { $set: { pinFails: 0, lockedUntil: null } });
         return json({ ok: true });
       }
     }
@@ -453,7 +667,7 @@ async function route(req: Request): Promise<Response> {
       const v = await visits(db).findOne({ _id: b });
       if (!v) throw new HttpError(404, 'Visit not found');
       const { state, windowEnd } = evaluate(v, s);
-      return json({ ...visitSummary(v), scans: v.scans.map((x, i) => ({ n: i + 1, at: x.at })), state, windowEnd: new Date(windowEnd).toISOString(), maxScans: s.maxScans, timezone: s.timezone });
+      return json({ ...visitSummary(v), scans: v.scans.map(scanRow), state, windowEnd: new Date(windowEnd).toISOString(), maxScans: s.maxScans, timezone: s.timezone });
     }
   }
 
@@ -464,7 +678,7 @@ export default async (req: Request, _context: Context) => {
   try {
     return await route(req);
   } catch (e: any) {
-    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError) return json({ error: e.message, code: e.code }, e.status);
     console.error(e);
     return json({ error: 'Server error, please try again' }, 500);
   }

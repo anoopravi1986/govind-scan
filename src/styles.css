@@ -175,3 +175,25 @@ legend { font-weight: 600; font-size: 0.9rem; margin-bottom: 0.4rem; }
   .topbar .who { margin-left: auto; }
   .topbar nav { order: 3; flex-basis: 100%; }
 }
+
+/* devices & PIN */
+.device-badge { display: flex; align-items: center; gap: 0.7rem; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 0.6rem 0.8rem; margin-top: 0.6rem; }
+.device-badge div { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.device-badge small { color: var(--muted); }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: #c7cfce; flex: none; }
+.dot.on { background: #25b55a; box-shadow: 0 0 0 3px #dff3e6; }
+.pair-form { display: flex; gap: 0.5rem; }
+.pair-form input { text-transform: uppercase; letter-spacing: 0.08em; }
+.pin-card { text-align: center; }
+.pin-input { font-size: 2rem; text-align: center; letter-spacing: 0.5em; margin: 0.5rem 0 1rem; }
+.pair-qr { display: block; width: 240px; max-width: 100%; margin: 0.5rem auto; border: 1px solid var(--line); border-radius: 12px; }
+.pair-code { text-align: center; font-size: 2rem; font-weight: 700; letter-spacing: 0.12em; margin: 0.25rem 0; font-variant-numeric: tabular-nums; }
+.steps { padding-left: 1.2rem; color: var(--ink); line-height: 1.5; }
+.small { font-size: 0.85rem; }
+.sub { display: block; color: var(--muted); font-size: 0.8rem; }
+.who-cell small { display: block; color: var(--muted); font-size: 0.8rem; }
+.tag.bad { background: var(--bad-bg); color: var(--bad); margin-left: 0.4rem; }
+.switch { flex-direction: row; align-items: center; gap: 0.6rem; font-weight: 600; }
+.switch input { width: 1.2rem; height: 1.2rem; accent-color: var(--brand); }
+.public-pass svg { color: var(--brand); margin-top: 0.5rem; }
+.scanner[hidden] { display: none; }

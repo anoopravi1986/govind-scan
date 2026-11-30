@@ -15,6 +15,29 @@ export interface Settings {
   timezone: string;
   today: string;
   tomorrow: string;
+  pinEnabled: boolean;
+  pinSet: boolean;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  checkpoint: string;
+  assignedTo: string;
+  pairedBy: { name: string; username: string };
+  pairedAt: string;
+  lastUsedAt: string | null;
+  scanCount: number;
+  lockedUntil: string | null;
+}
+
+export interface DeviceStatus {
+  device: Device;
+  pinRequired: boolean;
+  lockedOut: boolean;
+  unlocked: boolean;
+  unlockedUntil: string | null;
+  timezone: string;
 }
 
 export interface Visit {
@@ -28,7 +51,7 @@ export interface Visit {
   scanCount: number;
 }
 
-export interface ScanRow { n: number; at: string }
+export interface ScanRow { n: number; at: string; device: string | null; checkpoint: string | null; by: string | null }
 
 export interface VisitDetail extends Visit {
   scans: ScanRow[];

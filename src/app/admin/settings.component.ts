@@ -29,6 +29,19 @@ import { errorMessage } from '../core/format';
         <small class="muted">Decides when “today” starts and ends.</small>
       </label>
 
+      <h2 class="mt">Checkpoint PIN</h2>
+      <p class="muted">Only paired devices can scan. With the PIN on, staff must also enter the PIN on the device before scanning.
+        It stays unlocked until 30 minutes pass without a scan, or until they tap Lock.</p>
+      <label class="switch">
+        <input type="checkbox" name="pinEnabled" [(ngModel)]="pinEnabled" />
+        <span>Require checkpoint PIN on scanning devices</span>
+      </label>
+      <label>{{ pinSet() ? 'Change PIN' : 'Set PIN' }} <span class="opt">4–8 digits{{ pinSet() ? ', leave blank to keep the current PIN' : '' }}</span>
+        <input name="pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="8" [(ngModel)]="pin"
+               [placeholder]="pinSet() ? '••••  (PIN is set)' : 'e.g. 4826'" />
+        <small class="muted">Changing the PIN locks every device until the new PIN is entered.</small>
+      </label>
+
       @if (error()) { <p class="error">{{ error() }}</p> }
       @if (saved()) { <p class="ok">Saved.</p> }
       <button class="btn primary" [disabled]="busy()">Save settings</button>
@@ -50,6 +63,9 @@ export class SettingsComponent {
   maxScans = signal<number | null>(null);
   validityHours = signal<number | null>(null);
   timezone = signal('Asia/Kolkata');
+  pinEnabled = signal(false);
+  pinSet = signal(false);
+  pin = signal('');
   zones: string[] = (Intl as any).supportedValuesOf?.('timeZone') ?? ['Asia/Kolkata', 'Asia/Kuwait', 'UTC'];
   error = signal('');
   saved = signal(false);
@@ -64,6 +80,8 @@ export class SettingsComponent {
       this.maxScans.set(s.maxScans);
       this.validityHours.set(s.validityHours);
       this.timezone.set(s.timezone);
+      this.pinEnabled.set(s.pinEnabled);
+      this.pinSet.set(s.pinSet);
     }).catch((e) => this.error.set(errorMessage(e)));
   }
 
@@ -73,7 +91,12 @@ export class SettingsComponent {
     this.busy.set(true);
     try {
       const blank = (x: any) => (x === '' || x === undefined ? null : x);
-      await this.api.saveSettings({ maxScans: blank(this.maxScans()), validityHours: blank(this.validityHours()), timezone: this.timezone() });
+      const r = await this.api.saveSettings({
+        maxScans: blank(this.maxScans()), validityHours: blank(this.validityHours()), timezone: this.timezone(),
+        pinEnabled: this.pinEnabled(), pin: this.pin() || undefined,
+      });
+      this.pinSet.set(r.pinSet);
+      this.pin.set('');
       this.saved.set(true);
     } catch (e) {
       this.error.set(errorMessage(e));

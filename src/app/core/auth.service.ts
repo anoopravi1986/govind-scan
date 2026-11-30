@@ -46,11 +46,14 @@ export class AuthService {
 }
 
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
+  if (!req.url.startsWith('/api/')) return next(req);
+  const headers: Record<string, string> = {};
   const token = inject(AuthService).token;
-  if (token && req.url.startsWith('/api/')) {
-    req = req.clone({ setHeaders: { Authorization: `Bearer ${token}` } });
-  }
-  return next(req);
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  let deviceToken: string | null = null;
+  try { deviceToken = localStorage.getItem('gp_device'); } catch {}
+  if (deviceToken) headers['X-Device-Token'] = deviceToken;
+  return next(req.clone({ setHeaders: headers }));
 };
 
 export const adminGuard: CanActivateFn = async () => {
