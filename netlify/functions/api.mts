@@ -35,13 +35,24 @@ interface UserDoc {
 }
 interface Scan {
   at: Date;
+  gateId?: string;
+  gate?: string;
+  order?: number;
   deviceId?: string;
   device?: string;
   checkpoint?: string;
   by?: string;
 }
+interface GateDoc {
+  _id: ObjectId;
+  name: string;
+  order: number; // 1 = first gate; gates sharing a number are alternatives for the same step
+  createdAt: Date;
+  createdBy: string;
+}
 interface DeviceDoc {
   _id: ObjectId;
+  gateId: string | null;
   name: string;
   checkpoint: string;
   assignedTo: string;
@@ -57,6 +68,7 @@ interface DeviceDoc {
 }
 interface PairingDoc {
   _id: string; // the pairing code
+  gateId: string;
   name: string;
   checkpoint: string;
   assignedTo: string;
@@ -124,6 +136,17 @@ const settingsCol = (db: Db) => db.collection<SettingsDoc>('settings');
 const counters = (db: Db) => db.collection<{ _id: string; seq: number }>('counters');
 const devices = (db: Db) => db.collection<DeviceDoc>('devices');
 const pairings = (db: Db) => db.collection<PairingDoc>('pairings');
+const gates = (db: Db) => db.collection<GateDoc>('gates');
+
+async function allGates(db: Db): Promise<GateDoc[]> {
+  return gates(db).find().sort({ order: 1, name: 1 }).toArray();
+}
+function publicGate(g: GateDoc) {
+  return { id: g._id.toHexString(), name: g.name, order: g.order };
+}
+async function gateById(db: Db, id: unknown): Promise<GateDoc | null> {
+  return typeof id === 'string' && ObjectId.isValid(id) ? gates(db).findOne({ _id: new ObjectId(id) }) : null;
+}
 
 async function ensureSuperAdmin(db: Db) {
   const existing = await users(db).findOne({ role: 'superadmin' });
@@ -279,9 +302,11 @@ const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const newPairCode = () => Array.from({ length: 8 }, () => PAIR_ALPHABET[randomInt(PAIR_ALPHABET.length)]).join('');
 const normCode = (c: unknown) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-function publicDevice(d: DeviceDoc) {
+function publicDevice(d: DeviceDoc, gateList: GateDoc[] = []) {
+  const g = gateList.find((x) => x._id.toHexString() === d.gateId);
   return {
-    id: d._id.toHexString(), name: d.name, checkpoint: d.checkpoint, assignedTo: d.assignedTo,
+    id: d._id.toHexString(), name: d.name, assignedTo: d.assignedTo,
+    gate: g ? publicGate(g) : null,
     pairedBy: d.pairedBy, pairedAt: d.pairedAt, lastUsedAt: d.lastUsedAt, scanCount: d.scanCount,
     lockedUntil: d.lockedUntil && d.lockedUntil.getTime() > Date.now() ? d.lockedUntil : null,
   };
@@ -304,44 +329,66 @@ function deviceLockState(d: DeviceDoc, s: SettingsDoc, now = Date.now()) {
   return { pinRequired, lockedOut, unlocked };
 }
 
-/** A paired device that is allowed to scan right now (PIN unlocked if PIN is on). */
-async function requireReadyDevice(db: Db, req: Request, s: SettingsDoc): Promise<DeviceDoc> {
+/** A paired device, assigned to a gate, allowed to scan right now (PIN unlocked if PIN is on). */
+async function requireReadyDevice(db: Db, req: Request, s: SettingsDoc): Promise<{ d: DeviceDoc; gate: GateDoc }> {
   const d = await requireDevice(db, req);
   const st = deviceLockState(d, s);
   if (st.lockedOut) throw new HttpError(423, 'Too many wrong PIN attempts. Try again later.', 'pin_locked_out');
   if (!st.unlocked) throw new HttpError(423, 'Enter the checkpoint PIN to unlock scanning.', 'pin_required');
-  return d;
+  const gate = await gateById(db, d.gateId);
+  if (!gate) throw new HttpError(409, 'This device is not assigned to a gate. Ask an admin to assign one on the Devices page.', 'device_no_gate');
+  return { d, gate };
 }
 
 /* ------------------------- pass / scan logic ----------------------- */
 
 type PassState = 'not_yet' | 'active' | 'expired' | 'completed';
 
-function evaluate(v: VisitDoc, s: SettingsDoc, now = Date.now()) {
+/** Gate steps in order; gates sharing an order number are alternatives for that step. */
+function stepsOf(gateList: GateDoc[]) {
+  const orders = [...new Set(gateList.map((g) => g.order))].sort((a, b) => a - b);
+  return orders.map((order, i) => ({ step: i + 1, order, gates: gateList.filter((g) => g.order === order) }));
+}
+
+function evaluate(v: VisitDoc, s: SettingsDoc, gateList: GateDoc[], now = Date.now()) {
   const tz = s.timezone;
   const today = dateIn(tz, new Date(now));
   const first = v.scans[0];
   const windowEnd =
     first && s.validityHours ? first.at.getTime() + s.validityHours * 3_600_000 : endOfDay(v.date, tz);
+  const steps = stepsOf(gateList);
+  const done = new Set(v.scans.map((x) => x.order).filter((o): o is number => typeof o === 'number'));
+  const next = steps.find((st) => !done.has(st.order)) ?? null;
   let state: PassState;
-  if (s.maxScans && v.scans.length >= s.maxScans) state = 'completed';
+  if (steps.length && !next) state = 'completed';
   else if (!first && today < v.date) state = 'not_yet';
   else if (!first && today > v.date) state = 'expired';
   else if (now >= windowEnd) state = 'expired';
   else state = 'active';
-  return { state, windowEnd, today };
+  return { state, windowEnd, today, steps, next };
 }
 
-const scanRow = (x: Scan, i: number) => ({ n: i + 1, at: x.at, device: x.device ?? null, checkpoint: x.checkpoint ?? null, by: x.by ?? null });
+const scanRow = (x: Scan, i: number) => ({
+  n: i + 1, at: x.at, gate: x.gate ?? x.checkpoint ?? null, order: x.order ?? null, device: x.device ?? null, by: x.by ?? null,
+});
 
-function passView(v: VisitDoc, s: SettingsDoc, result: 'recorded' | 'duplicate' | 'rejected' | 'viewed') {
-  const { state, windowEnd } = evaluate(v, s);
+type ScanResult = 'recorded' | 'duplicate' | 'rejected' | 'viewed';
+
+function passView(v: VisitDoc, s: SettingsDoc, gateList: GateDoc[], result: ScanResult, extra: { reason?: string; message?: string; here?: GateDoc } = {}) {
+  const { state, windowEnd, steps, next } = evaluate(v, s, gateList);
   return {
     result,
     state,
+    reason: extra.reason ?? null,
+    message: extra.message ?? null,
+    here: extra.here ? publicGate(extra.here) : null,
+    nextGates: next ? next.gates.map((g) => g.name) : [],
     visit: { name: v.name, guests: v.guests, date: v.date },
+    steps: steps.map((st) => {
+      const sc = v.scans.find((x) => x.order === st.order);
+      return { step: st.step, order: st.order, gates: st.gates.map((g) => g.name), scan: sc ? scanRow(sc, v.scans.indexOf(sc)) : null };
+    }),
     scans: v.scans.map(scanRow),
-    maxScans: s.maxScans,
     validityHours: s.validityHours,
     windowEnd: new Date(windowEnd).toISOString(),
     timezone: s.timezone,
@@ -349,21 +396,40 @@ function passView(v: VisitDoc, s: SettingsDoc, result: 'recorded' | 'duplicate' 
   };
 }
 
-async function recordScan(db: Db, id: string, s: SettingsDoc, d: DeviceDoc) {
+async function recordScan(db: Db, id: string, s: SettingsDoc, d: DeviceDoc, gate: GateDoc) {
+  const gateList = await allGates(db);
   for (let attempt = 0; attempt < 5; attempt++) {
     const v = await visits(db).findOne({ _id: id });
     if (!v) throw new HttpError(404, 'This QR code is not valid');
     const now = Date.now();
-    const { state } = evaluate(v, s, now);
-    if (state !== 'active') return passView(v, s, 'rejected');
-    const last = v.scans[v.scans.length - 1];
-    if (last && now - last.at.getTime() < DUPLICATE_WINDOW_MS) return passView(v, s, 'duplicate');
+    const view = (r: ScanResult, reason?: string, message?: string) => passView(v, s, gateList, r, { reason, message, here: gate });
+
+    // Already passed this gate's step?
+    const prev = v.scans.find((x) => x.order === gate.order);
+    if (prev) {
+      // Same device re-scanning within seconds (e.g. camera read twice): warn, never admit again.
+      if (prev.deviceId === d._id.toHexString() && now - prev.at.getTime() < DUPLICATE_WINDOW_MS) {
+        return view('duplicate', undefined,
+          `Scanned on this device at ${fmtClock(prev.at, s.timezone)} just now. Do not admit anyone else with this pass.`);
+      }
+      return view('rejected', 'already_passed',
+        `This pass was already scanned at ${prev.gate ?? 'this gate'} (${fmtClock(prev.at, s.timezone)}). Each gate allows it only once.`);
+    }
+    const { state, next } = evaluate(v, s, gateList, now);
+    if (state !== 'active') return view('rejected');
+    if (next && next.order !== gate.order) {
+      return view('rejected', 'wrong_gate',
+        `Wrong gate. This pass must be scanned at ${next.gates.map((g) => g.name).join(' or ')} first.`);
+    }
 
     // Optimistic concurrency: only push if nobody else pushed since we read.
     const n = v.scans.length;
     const res = await visits(db).findOneAndUpdate(
       { _id: id, [`scans.${n}`]: { $exists: false } } as any,
-      { $push: { scans: { at: new Date(now), deviceId: d._id.toHexString(), device: d.name, checkpoint: d.checkpoint, by: d.assignedTo } } },
+      { $push: { scans: {
+        at: new Date(now), gateId: gate._id.toHexString(), gate: gate.name, order: gate.order,
+        deviceId: d._id.toHexString(), device: d.name, by: d.assignedTo,
+      } } },
       { returnDocument: 'after' },
     );
     if (res) {
@@ -371,10 +437,14 @@ async function recordScan(db: Db, id: string, s: SettingsDoc, d: DeviceDoc) {
         { _id: d._id },
         { $set: { lastUsedAt: new Date(now), ...(s.pinEnabled ? { unlockedUntil: new Date(now + UNLOCK_IDLE_MS) } : {}) }, $inc: { scanCount: 1 } },
       );
-      return passView(res, s, 'recorded');
+      return passView(res, s, gateList, 'recorded', { here: gate });
     }
   }
   throw new HttpError(409, 'Busy, please scan again');
+}
+
+function fmtClock(d: Date, tz: string) {
+  return new Intl.DateTimeFormat('en-GB', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: tz }).format(d);
 }
 
 /* ----------------------------- routes ------------------------------ */
@@ -392,12 +462,12 @@ async function route(req: Request): Promise<Response> {
   /* ---- scanning: paired (and PIN-unlocked) devices only ---- */
   if (a === 'scan' && b) {
     const s = await getSettings(db);
-    const d = await requireReadyDevice(db, req, s);
-    if (m === 'POST') return json(await recordScan(db, b, s, d));
+    const { d, gate } = await requireReadyDevice(db, req, s);
+    if (m === 'POST') return json(await recordScan(db, b, s, d, gate));
     if (m === 'GET') {
       const v = await visits(db).findOne({ _id: b });
       if (!v) throw new HttpError(404, 'This QR code is not valid');
-      return json(passView(v, s, 'viewed'));
+      return json(passView(v, s, await allGates(db), 'viewed', { here: gate }));
     }
   }
 
@@ -415,20 +485,20 @@ async function route(req: Request): Promise<Response> {
       if (!p) throw new HttpError(400, 'This pairing code is wrong, already used or expired. Ask an admin for a new one.');
       const token = randomBytes(32).toString('base64url');
       const dev: DeviceDoc = {
-        _id: new ObjectId(), name: p.name, checkpoint: p.checkpoint, assignedTo: p.assignedTo,
+        _id: new ObjectId(), gateId: p.gateId ?? null, name: p.name, checkpoint: p.checkpoint, assignedTo: p.assignedTo,
         tokenHash: sha256(token), pairedBy: p.createdBy, pairedAt: now, lastUsedAt: null, scanCount: 0,
         pinFails: 0, lockedUntil: null, unlockedUntil: null, unlockedPinVersion: null,
       };
       await devices(db).insertOne(dev);
       await pairings(db).updateOne({ _id: p._id }, { $set: { deviceId: dev._id.toHexString() } });
-      return json({ deviceToken: token, device: publicDevice(dev) }, 201);
+      return json({ deviceToken: token, device: publicDevice(dev, await allGates(db)) }, 201);
     }
     const d = await requireDevice(db, req);
     const s = await getSettings(db);
     if (b === 'me' && m === 'GET') {
       const st = deviceLockState(d, s);
       return json({
-        device: publicDevice(d), ...st,
+        device: publicDevice(d, await allGates(db)), ...st,
         unlockedUntil: st.pinRequired && st.unlocked ? d.unlockedUntil : null,
         timezone: s.timezone,
       });
@@ -485,7 +555,7 @@ async function route(req: Request): Promise<Response> {
       const s = await getSettings(db);
       const today = dateIn(s.timezone);
       return json({
-        maxScans: s.maxScans, validityHours: s.validityHours, timezone: s.timezone, today, tomorrow: addDays(today, 1),
+        validityHours: s.validityHours, timezone: s.timezone, today, tomorrow: addDays(today, 1),
         pinEnabled: !!s.pinEnabled, pinSet: !!s.pinHash,
       });
     }
@@ -502,7 +572,6 @@ async function route(req: Request): Promise<Response> {
       if (!isValidTz(timezone)) throw new HttpError(400, 'Unknown timezone');
       const current = await getSettings(db);
       const doc: Partial<SettingsDoc> = {
-        maxScans: num(inp.maxScans, 'Number of scans', true),
         validityHours: num(inp.validityHours, 'Validity hours', false),
         timezone, pinEnabled: !!inp.pinEnabled, updatedAt: new Date(), updatedBy: me.username,
       };
@@ -514,7 +583,7 @@ async function route(req: Request): Promise<Response> {
       }
       if (doc.pinEnabled && !doc.pinHash && !current.pinHash) throw new HttpError(400, 'Set a checkpoint PIN before turning it on');
       await settingsCol(db).updateOne({ _id: 'global' }, { $set: doc }, { upsert: true });
-      return json({ maxScans: doc.maxScans, validityHours: doc.validityHours, timezone, pinEnabled: doc.pinEnabled, pinSet: !!(doc.pinHash || current.pinHash) });
+      return json({ validityHours: doc.validityHours, timezone, pinEnabled: doc.pinEnabled, pinSet: !!(doc.pinHash || current.pinHash) });
     }
   }
 
@@ -560,15 +629,17 @@ async function route(req: Request): Promise<Response> {
   if (a === 'devices') {
     const me = await requireUser(db, req);
     if (!b && m === 'GET') {
-      const list = await devices(db).find().sort({ pairedAt: -1 }).toArray();
-      return json(list.map(publicDevice));
+      const [list, gl] = await Promise.all([devices(db).find().sort({ pairedAt: -1 }).toArray(), allGates(db)]);
+      return json(list.map((d) => publicDevice(d, gl)));
     }
     if (b === 'pairings' && !c && m === 'POST') {
       const inp = await body(req);
       const name = String(inp.name || '').trim().slice(0, 60);
       if (!name) throw new HttpError(400, 'Give the device a name, e.g. "Main Gate – Phone 1"');
+      const gate = await gateById(db, inp.gateId);
+      if (!gate) throw new HttpError(400, 'Choose the gate this device will scan at');
       const doc: PairingDoc = {
-        _id: newPairCode(), name,
+        _id: newPairCode(), gateId: gate._id.toHexString(), name,
         checkpoint: String(inp.checkpoint || '').trim().slice(0, 60),
         assignedTo: String(inp.assignedTo || '').trim().slice(0, 60),
         createdBy: { name: me.name, username: me.username },
@@ -581,7 +652,7 @@ async function route(req: Request): Promise<Response> {
       const p = await pairings(db).findOne({ _id: normCode(c) });
       if (!p) throw new HttpError(404, 'Pairing not found');
       const dev = p.deviceId ? await devices(db).findOne({ _id: new ObjectId(p.deviceId) }) : null;
-      return json({ used: !!p.usedAt, expired: !p.usedAt && p.expiresAt.getTime() < Date.now(), device: dev ? publicDevice(dev) : null });
+      return json({ used: !!p.usedAt, expired: !p.usedAt && p.expiresAt.getTime() < Date.now(), device: dev ? publicDevice(dev, await allGates(db)) : null });
     }
     if (b && ObjectId.isValid(b)) {
       const _id = new ObjectId(b);
@@ -595,14 +666,54 @@ async function route(req: Request): Promise<Response> {
         const inp = await body(req);
         const name = String(inp.name ?? dev.name).trim().slice(0, 60);
         if (!name) throw new HttpError(400, 'Device name is required');
+        const gate = await gateById(db, inp.gateId ?? dev.gateId);
+        if (!gate) throw new HttpError(400, 'Choose the gate this device will scan at');
         await devices(db).updateOne({ _id }, { $set: {
-          name, checkpoint: String(inp.checkpoint ?? dev.checkpoint).trim().slice(0, 60),
+          gateId: gate._id.toHexString(), name, checkpoint: String(inp.checkpoint ?? dev.checkpoint).trim().slice(0, 60),
           assignedTo: String(inp.assignedTo ?? dev.assignedTo).trim().slice(0, 60),
         } });
-        return json(publicDevice((await devices(db).findOne({ _id }))!));
+        return json(publicDevice((await devices(db).findOne({ _id }))!, await allGates(db)));
       }
       if (c === 'unblock' && m === 'POST') {
         await devices(db).updateOne({ _id }, { $set: { pinFails: 0, lockedUntil: null } });
+        return json({ ok: true });
+      }
+    }
+  }
+
+  /* ---- gates: admins and super admin ---- */
+  if (a === 'gates') {
+    const me = await requireUser(db, req);
+    const parse = async () => {
+      const inp = await body(req);
+      const name = String(inp.name || '').trim().slice(0, 60);
+      const order = Number(inp.order);
+      if (!name) throw new HttpError(400, 'Gate name is required');
+      if (!Number.isInteger(order) || order < 1 || order > 99) throw new HttpError(400, 'Order must be a whole number from 1 to 99');
+      return { name, order };
+    };
+    if (!b && m === 'GET') {
+      const [gl, devs] = await Promise.all([allGates(db), devices(db).find().toArray()]);
+      return json(gl.map((g) => ({ ...publicGate(g), deviceCount: devs.filter((d) => d.gateId === g._id.toHexString()).length })));
+    }
+    if (!b && m === 'POST') {
+      const { name, order } = await parse();
+      const g: GateDoc = { _id: new ObjectId(), name, order, createdAt: new Date(), createdBy: me.username };
+      await gates(db).insertOne(g);
+      return json(publicGate(g), 201);
+    }
+    if (b && ObjectId.isValid(b)) {
+      const _id = new ObjectId(b);
+      if (!(await gates(db).findOne({ _id }))) throw new HttpError(404, 'Gate not found');
+      if (m === 'PUT') {
+        const { name, order } = await parse();
+        await gates(db).updateOne({ _id }, { $set: { name, order } });
+        return json({ id: b, name, order });
+      }
+      if (m === 'DELETE') {
+        const used = (await devices(db).find({ gateId: b }).toArray()).length;
+        if (used) throw new HttpError(400, `Move or remove the ${used} device(s) assigned to this gate first`);
+        await gates(db).deleteOne({ _id });
         return json({ ok: true });
       }
     }
@@ -666,8 +777,8 @@ async function route(req: Request): Promise<Response> {
     if (b && m === 'GET') {
       const v = await visits(db).findOne({ _id: b });
       if (!v) throw new HttpError(404, 'Visit not found');
-      const { state, windowEnd } = evaluate(v, s);
-      return json({ ...visitSummary(v), scans: v.scans.map(scanRow), state, windowEnd: new Date(windowEnd).toISOString(), maxScans: s.maxScans, timezone: s.timezone });
+      const { state, windowEnd } = evaluate(v, s, await allGates(db));
+      return json({ ...visitSummary(v), scans: v.scans.map(scanRow), state, windowEnd: new Date(windowEnd).toISOString(), timezone: s.timezone });
     }
   }
 

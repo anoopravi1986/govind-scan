@@ -68,6 +68,14 @@ export function passIdFrom(text: string): string | null {
           </form>
         }
 
+        @case ('no_gate') {
+          <div class="banner warn">
+            <strong>No gate assigned</strong>
+            <span>“{{ d()?.name }}” is paired but not assigned to a gate. Ask an admin to assign it on the Devices page.</span>
+          </div>
+          <button class="btn ghost block" (click)="dev.refresh()">Check again</button>
+        }
+
         @case ('locked_out') {
           <div class="banner bad">
             <strong>Device locked</strong>
@@ -130,7 +138,7 @@ export class ScanHomeComponent implements OnDestroy {
   d = computed(() => this.dev.status()?.device);
   deviceLine = computed(() => {
     const d = this.d();
-    return d ? [d.checkpoint, d.assignedTo].filter(Boolean).join(' · ') || 'Paired device' : '';
+    return d ? [d.gate ? `${d.gate.name} (gate order ${d.gate.order})` : null, d.assignedTo].filter(Boolean).join(' · ') : '';
   });
   lockedUntilText = computed(() => {
     const s = this.dev.status();

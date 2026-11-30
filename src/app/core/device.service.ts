@@ -5,7 +5,7 @@ import { Device, DeviceStatus } from './models';
 
 const KEY = 'gp_device';
 
-export type DeviceMode = 'loading' | 'unpaired' | 'locked' | 'locked_out' | 'ready' | 'error';
+export type DeviceMode = 'loading' | 'unpaired' | 'no_gate' | 'locked' | 'locked_out' | 'ready' | 'error';
 
 /** State of this browser as a checkpoint scanner (paired? PIN unlocked?). */
 @Injectable({ providedIn: 'root' })
@@ -20,6 +20,7 @@ export class DeviceService {
     if (this.loadError()) return 'error';
     const s = this.status();
     if (!s) return 'unpaired';
+    if (!s.device.gate) return 'no_gate';
     if (s.lockedOut) return 'locked_out';
     if (!s.unlocked) return 'locked';
     return 'ready';

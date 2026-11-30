@@ -3,10 +3,10 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { DeviceService } from '../core/device.service';
 import { Location } from '@angular/common';
 import { ApiService } from '../core/api.service';
-import { PassView } from '../core/models';
+import { PassStep, PassView } from '../core/models';
 import { errorMessage, fmtDate, fmtDateTime, fmtDuration, fmtTime } from '../core/format';
 
-interface Row { n: number; done: boolean; at?: string; latest: boolean; where?: string; by?: string }
+
 
 @Component({
   selector: 'app-pass',
@@ -17,7 +17,7 @@ interface Row { n: number; done: boolean; at?: string; latest: boolean; where?: 
         <section class="card center public-pass">
           <svg viewBox="0 0 24 24" width="56" height="56" aria-hidden="true"><path fill="currentColor" d="M3 3h6v6H3V3Zm2 2v2h2V5H5Zm10-2h6v6h-6V3Zm2 2v2h2V5h-2ZM3 15h6v6H3v-6Zm2 2v2h2v-2H5Zm8-4h2v2h-2v-2Zm2 2h2v2h-2v-2Zm2-2h2v2h-2v-2Zm0 4h4v2h-2v2h-2v-4Zm-4 2h2v2h-2v-2Zm0-6h2v2h-2v-2Z"/></svg>
           <h1>Visitor pass</h1>
-          <p class="muted">Please show this QR code at the entrance and at each checkpoint. Only authorized checkpoint devices can scan it.</p>
+          <p class="muted">Please show this QR code at each gate, in order. Only authorized gate devices can scan it.</p>
         </section>
       } @else if (loading()) {
         <div class="card center"><p class="muted">Checking pass…</p></div>
@@ -40,24 +40,27 @@ interface Row { n: number; done: boolean; at?: string; latest: boolean; where?: 
 
           @if (p.state === 'active') {
             <div class="countdown">
-              <span>{{ p.validityHours ? 'Time remaining for other checkpoints' : 'Valid until end of the visit day' }}</span>
+              <span>{{ p.validityHours ? 'Time remaining for the next gates' : 'Valid until end of the visit day' }}</span>
               <strong>{{ remaining() }}</strong>
             </div>
           }
 
-          <h3>Scans {{ p.maxScans ? '(' + p.scans.length + ' of ' + p.maxScans + ')' : '(' + p.scans.length + ')' }}</h3>
+          <h3>Gates ({{ doneCount() }} of {{ p.steps.length }})</h3>
           <table class="tbl scans">
-            <thead><tr><th>Scan</th><th>Status</th><th>Time</th><th>Checkpoint</th></tr></thead>
+            <thead><tr><th>#</th><th>Gate</th><th>Status</th><th>Time</th></tr></thead>
             <tbody>
-              @for (r of rows(); track r.n) {
-                <tr [class.latest]="r.latest" [class.pending]="!r.done">
-                  <td>Scan {{ r.n }}</td>
-                  <td>@if (r.done) { <span class="tag ok">Done</span> } @else { <span class="tag">Pending</span> }</td>
-                  <td>{{ r.at ? fmtTime(r.at, p.timezone) : '—' }}</td>
-                  <td class="who-cell">@if (r.done) { {{ r.where }}@if (r.by) {<small>{{ r.by }}</small>} } @else { — }</td>
+              @for (st of p.steps; track st.order) {
+                <tr [class.latest]="isLatest(st)" [class.pending]="!st.scan" [class.here]="p.here?.order === st.order">
+                  <td>{{ st.step }}</td>
+                  <td class="who-cell">{{ st.scan?.gate || st.gates.join(' / ') }}
+                    @if (st.scan) { <small>{{ [st.scan.device, st.scan.by].filter(truthy).join(' · ') }}</small> }
+                    @else if (p.here?.order === st.order) { <small>This gate</small> }
+                  </td>
+                  <td>@if (st.scan) { <span class="tag ok">Done</span> } @else { <span class="tag">Pending</span> }</td>
+                  <td>{{ st.scan ? fmtTime(st.scan.at, p.timezone) : '—' }}</td>
                 </tr>
               } @empty {
-                <tr><td colspan="4" class="muted">No scans yet.</td></tr>
+                <tr><td colspan="4" class="muted">No gates are set up yet.</td></tr>
               }
             </tbody>
           </table>
@@ -93,20 +96,12 @@ export class PassComponent implements OnDestroy {
     return s.length ? s[s.length - 1].at : null;
   });
 
-  rows = computed<Row[]>(() => {
+  truthy = (x: unknown) => !!x;
+  doneCount = computed(() => this.pass()?.steps.filter((st) => st.scan).length ?? 0);
+  isLatest(st: PassStep) {
     const p = this.pass();
-    if (!p) return [];
-    const total = p.maxScans ? Math.max(p.maxScans, p.scans.length) : p.scans.length;
-    const latestN = p.result === 'recorded' ? p.scans.length : -1;
-    return Array.from({ length: total }, (_, i) => {
-      const s = p.scans[i];
-      return {
-        n: i + 1, done: !!s, at: s?.at, latest: i + 1 === latestN,
-        where: s ? s.checkpoint || s.device || '—' : undefined,
-        by: s ? [s.checkpoint ? s.device : null, s.by].filter(Boolean).join(' · ') || undefined : undefined,
-      };
-    });
-  });
+    return !!p && p.result === 'recorded' && !!st.scan && st.scan.n === p.scans.length;
+  }
 
   remaining = computed(() => {
     const p = this.pass();
@@ -116,14 +111,16 @@ export class PassComponent implements OnDestroy {
 
   banner = computed(() => {
     const p = this.pass()!;
-    const n = p.scans.length;
-    if (p.result === 'recorded') return { cls: 'banner good', title: `Scan ${n} recorded`, text: 'Entry allowed.' };
-    if (p.result === 'duplicate') return { cls: 'banner good', title: 'Already scanned', text: 'This pass was scanned a moment ago. Entry allowed.' };
+    const here = p.here?.name ?? 'this gate';
+    if (p.result === 'recorded') return { cls: 'banner good', title: `Entry allowed at ${here}`, text: `Gate ${this.doneCount()} of ${p.steps.length} done.` };
+    if (p.result === 'duplicate') return { cls: 'banner warn', title: 'Already scanned here', text: p.message ?? '' };
+    if (p.result === 'rejected' && p.reason === 'wrong_gate') return { cls: 'banner bad', title: 'Entry denied: wrong gate', text: p.message ?? '' };
+    if (p.result === 'rejected' && p.reason === 'already_passed') return { cls: 'banner bad', title: 'Entry denied: already used here', text: p.message ?? '' };
     const byState: Record<string, { cls: string; title: string; text: string }> = {
-      completed: { cls: 'banner bad', title: 'All scans used', text: `This pass has used all ${p.maxScans} scans.` },
+      completed: { cls: 'banner bad', title: 'All gates done', text: 'This pass has already been scanned at every gate.' },
       expired: { cls: 'banner bad', title: 'Pass expired', text: 'The time allowed for this pass is over.' },
       not_yet: { cls: 'banner warn', title: 'Not valid yet', text: `This pass is for ${fmtDate(p.visit.date)}.` },
-      active: { cls: 'banner info', title: 'Valid pass', text: 'Showing the latest scan details.' },
+      active: { cls: 'banner info', title: 'Valid pass', text: p.nextGates.length ? `Next gate: ${p.nextGates.join(' or ')}.` : 'Showing the latest scan details.' },
     };
     const b = byState[p.state];
     if (p.result === 'rejected') return { ...b, title: `Entry denied: ${b.title.toLowerCase()}` };
@@ -160,7 +157,7 @@ export class PassComponent implements OnDestroy {
       if (code === 'device_unpaired') {
         this.dev.forget();
         this.publicView.set(true);
-      } else if (code === 'pin_required' || code === 'pin_locked_out') {
+      } else if (code === 'pin_required' || code === 'pin_locked_out' || code === 'device_no_gate') {
         this.router.navigate(['/'], { queryParams: { next: `/v/${this.token}` }, replaceUrl: true });
         return;
       } else {

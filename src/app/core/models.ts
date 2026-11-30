@@ -9,8 +9,9 @@ export interface User {
   createdBy?: string;
 }
 
+export interface Gate { id: string; name: string; order: number; deviceCount?: number }
+
 export interface Settings {
-  maxScans: number | null;
   validityHours: number | null;
   timezone: string;
   today: string;
@@ -22,7 +23,7 @@ export interface Settings {
 export interface Device {
   id: string;
   name: string;
-  checkpoint: string;
+  gate: Gate | null;
   assignedTo: string;
   pairedBy: { name: string; username: string };
   pairedAt: string;
@@ -51,13 +52,14 @@ export interface Visit {
   scanCount: number;
 }
 
-export interface ScanRow { n: number; at: string; device: string | null; checkpoint: string | null; by: string | null }
+export interface ScanRow { n: number; at: string; gate: string | null; order: number | null; device: string | null; by: string | null }
+
+export interface PassStep { step: number; order: number; gates: string[]; scan: ScanRow | null }
 
 export interface VisitDetail extends Visit {
   scans: ScanRow[];
   state: PassState;
   windowEnd: string;
-  maxScans: number | null;
   timezone: string;
 }
 
@@ -66,9 +68,13 @@ export type PassState = 'not_yet' | 'active' | 'expired' | 'completed';
 export interface PassView {
   result: 'recorded' | 'duplicate' | 'rejected' | 'viewed';
   state: PassState;
+  reason: 'already_passed' | 'wrong_gate' | null;
+  message: string | null;
+  here: Gate | null;
+  nextGates: string[];
+  steps: PassStep[];
   visit: { name: string; guests: number; date: string };
   scans: ScanRow[];
-  maxScans: number | null;
   validityHours: number | null;
   windowEnd: string;
   timezone: string;

@@ -1,7 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
-import { Device, PassView, Settings, User, Visit, VisitDetail } from './models';
+import { Device, Gate, PassView, Settings, User, Visit, VisitDetail } from './models';
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
@@ -9,7 +9,7 @@ export class ApiService {
   private p = <T>(o: any) => firstValueFrom<T>(o);
 
   settings() { return this.p<Settings>(this.http.get('/api/settings')); }
-  saveSettings(s: { maxScans: number | null; validityHours: number | null; timezone: string; pinEnabled: boolean; pin?: string }) {
+  saveSettings(s: { validityHours: number | null; timezone: string; pinEnabled: boolean; pin?: string }) {
     return this.p<Settings>(this.http.put('/api/settings', s));
   }
 
@@ -35,15 +35,20 @@ export class ApiService {
   }
 
   devices() { return this.p<Device[]>(this.http.get('/api/devices')); }
-  createPairing(d: { name: string; checkpoint: string; assignedTo: string }) {
+  createPairing(d: { name: string; gateId: string; assignedTo: string }) {
     return this.p<{ code: string; expiresAt: string }>(this.http.post('/api/devices/pairings', d));
   }
   pairingStatus(code: string) {
     return this.p<{ used: boolean; expired: boolean; device: Device | null }>(this.http.get(`/api/devices/pairings/${code}`));
   }
-  updateDevice(id: string, d: { name: string; checkpoint: string; assignedTo: string }) { return this.p<Device>(this.http.put(`/api/devices/${id}`, d)); }
+  updateDevice(id: string, d: { name: string; gateId: string; assignedTo: string }) { return this.p<Device>(this.http.put(`/api/devices/${id}`, d)); }
   deleteDevice(id: string) { return this.p(this.http.delete(`/api/devices/${id}`)); }
   unblockDevice(id: string) { return this.p(this.http.post(`/api/devices/${id}/unblock`, {})); }
+
+  gates() { return this.p<Gate[]>(this.http.get('/api/gates')); }
+  createGate(g: { name: string; order: number }) { return this.p<Gate>(this.http.post('/api/gates', g)); }
+  updateGate(id: string, g: { name: string; order: number }) { return this.p<Gate>(this.http.put(`/api/gates/${id}`, g)); }
+  deleteGate(id: string) { return this.p(this.http.delete(`/api/gates/${id}`)); }
 
   scan(token: string) { return this.p<PassView>(this.http.post(`/api/scan/${encodeURIComponent(token)}`, {})); }
   viewPass(token: string) { return this.p<PassView>(this.http.get(`/api/scan/${encodeURIComponent(token)}`)); }

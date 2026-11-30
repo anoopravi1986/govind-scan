@@ -58,7 +58,7 @@ import { PassShareComponent } from './pass-share.component';
                     <tr>
                       <td>Scan {{ s.n }}</td>
                       <td>{{ fmtDateTime(s.at, d.timezone) }}</td>
-                      <td class="who-cell">{{ s.checkpoint || s.device || '—' }}<small>{{ [s.checkpoint ? s.device : null, s.by].filter(truthy).join(' · ') }}</small></td>
+                      <td class="who-cell">{{ s.gate || '—' }}<small>{{ [s.device, s.by].filter(truthy).join(' · ') }}</small></td>
                     </tr>
                   }
                 </tbody>

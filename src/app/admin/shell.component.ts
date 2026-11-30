@@ -11,7 +11,7 @@ import { AuthService } from '../core/auth.service';
       <nav>
         <a routerLink="/admin" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">New guest</a>
         <a routerLink="/admin/visits" routerLinkActive="active">Visits</a>
-        <a routerLink="/admin/devices" routerLinkActive="active">Devices</a>
+        <a routerLink="/admin/devices" routerLinkActive="active">Gates &amp; devices</a>
         @if (auth.isSuper()) {
           <a routerLink="/admin/admins" routerLinkActive="active">Admins</a>
           <a routerLink="/admin/settings" routerLinkActive="active">Settings</a>

@@ -1,20 +1,20 @@
 import { Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { RouterLink } from '@angular/router';
 import { ApiService } from '../core/api.service';
 import { errorMessage } from '../core/format';
 
 @Component({
   selector: 'app-settings',
-  imports: [FormsModule],
+  imports: [FormsModule, RouterLink],
   template: `
     <h1>Settings</h1>
     <form class="card" (ngSubmit)="save()">
       <h2>QR code rules</h2>
       <p class="muted">These apply to every visitor pass. Leave a field blank for no limit.</p>
 
-      <label>Number of scans allowed per QR code
-        <input name="maxScans" type="number" min="1" step="1" inputmode="numeric" [(ngModel)]="maxScans" placeholder="No limit" />
-      </label>
+      <p class="note">Scans per pass are set by your gates: a pass is scanned once at each gate step, in order.
+        Manage gates on the <a routerLink="/admin/devices">Devices</a> page.</p>
 
       <label>Validity after first scan (hours)
         <input name="hours" type="number" min="0.1" step="0.1" inputmode="decimal" [(ngModel)]="validityHours" placeholder="No limit" />
@@ -60,7 +60,6 @@ import { errorMessage } from '../core/format';
 })
 export class SettingsComponent {
   private api = inject(ApiService);
-  maxScans = signal<number | null>(null);
   validityHours = signal<number | null>(null);
   timezone = signal('Asia/Kolkata');
   pinEnabled = signal(false);
@@ -77,7 +76,6 @@ export class SettingsComponent {
 
   constructor() {
     this.api.settings().then((s) => {
-      this.maxScans.set(s.maxScans);
       this.validityHours.set(s.validityHours);
       this.timezone.set(s.timezone);
       this.pinEnabled.set(s.pinEnabled);
@@ -92,7 +90,7 @@ export class SettingsComponent {
     try {
       const blank = (x: any) => (x === '' || x === undefined ? null : x);
       const r = await this.api.saveSettings({
-        maxScans: blank(this.maxScans()), validityHours: blank(this.validityHours()), timezone: this.timezone(),
+        validityHours: blank(this.validityHours()), timezone: this.timezone(),
         pinEnabled: this.pinEnabled(), pin: this.pin() || undefined,
       });
       this.pinSet.set(r.pinSet);
