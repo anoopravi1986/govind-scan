@@ -1,0 +1,21 @@
+import { Routes } from '@angular/router';
+import { adminGuard, superGuard } from './core/auth.service';
+
+export const routes: Routes = [
+  { path: '', loadComponent: () => import('./front/scan-home.component').then((m) => m.ScanHomeComponent), title: 'Visitor check-in' },
+  { path: 'v/:token', loadComponent: () => import('./front/pass.component').then((m) => m.PassComponent), title: 'Visitor pass' },
+  { path: 'admin/login', loadComponent: () => import('./admin/login.component').then((m) => m.LoginComponent), title: 'Admin login' },
+  {
+    path: 'admin',
+    canActivate: [adminGuard],
+    loadComponent: () => import('./admin/shell.component').then((m) => m.AdminShellComponent),
+    children: [
+      { path: '', loadComponent: () => import('./admin/guest-entry.component').then((m) => m.GuestEntryComponent), title: 'New guest' },
+      { path: 'visits', loadComponent: () => import('./admin/visits.component').then((m) => m.VisitsComponent), title: 'Visits' },
+      { path: 'visits/archive', loadComponent: () => import('./admin/archive.component').then((m) => m.ArchiveComponent), title: 'Archive' },
+      { path: 'admins', canActivate: [superGuard], loadComponent: () => import('./admin/admins.component').then((m) => m.AdminsComponent), title: 'Admins' },
+      { path: 'settings', canActivate: [superGuard], loadComponent: () => import('./admin/settings.component').then((m) => m.SettingsComponent), title: 'Settings' },
+    ],
+  },
+  { path: '**', redirectTo: '' },
+];

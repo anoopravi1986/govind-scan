@@ -1,0 +1,45 @@
+import { Injectable, inject } from '@angular/core';
+import { HttpClient, HttpParams } from '@angular/common/http';
+import { firstValueFrom } from 'rxjs';
+import { PassView, Settings, User, Visit, VisitDetail } from './models';
+
+@Injectable({ providedIn: 'root' })
+export class ApiService {
+  private http = inject(HttpClient);
+  private p = <T>(o: any) => firstValueFrom<T>(o);
+
+  settings() { return this.p<Settings>(this.http.get('/api/settings')); }
+  saveSettings(s: { maxScans: number | null; validityHours: number | null; timezone: string }) {
+    return this.p<Settings>(this.http.put('/api/settings', s));
+  }
+
+  createVisit(v: { name: string; guests: number | null; phone: string; date: string }) {
+    return this.p<Visit>(this.http.post('/api/visits', v));
+  }
+  currentVisits(filter: { date?: string; name?: string }) {
+    return this.p<{ today: string; todayVisits: Visit[]; upcoming: Visit[] }>(
+      this.http.get('/api/visits', { params: this.params({ scope: 'current', ...filter }) }));
+  }
+  archivedVisits(filter: { date?: string; name?: string }) {
+    return this.p<{ today: string; visits: Visit[] }>(
+      this.http.get('/api/visits', { params: this.params({ scope: 'archive', ...filter }) }));
+  }
+  visit(id: string) { return this.p<VisitDetail>(this.http.get(`/api/visits/${encodeURIComponent(id)}`)); }
+
+  users() { return this.p<User[]>(this.http.get('/api/users')); }
+  createUser(u: { username: string; name: string; password: string }) { return this.p<User>(this.http.post('/api/users', u)); }
+  deleteUser(id: string) { return this.p(this.http.delete(`/api/users/${id}`)); }
+  resetPassword(id: string, password: string) { return this.p(this.http.put(`/api/users/${id}/password`, { password })); }
+  changeOwnPassword(currentPassword: string, newPassword: string) {
+    return this.p(this.http.put('/api/auth/password', { currentPassword, newPassword }));
+  }
+
+  scan(token: string) { return this.p<PassView>(this.http.post(`/api/scan/${encodeURIComponent(token)}`, {})); }
+  viewPass(token: string) { return this.p<PassView>(this.http.get(`/api/scan/${encodeURIComponent(token)}`)); }
+
+  private params(o: Record<string, string | undefined>) {
+    let p = new HttpParams();
+    for (const [k, v] of Object.entries(o)) if (v) p = p.set(k, v);
+    return p;
+  }
+}

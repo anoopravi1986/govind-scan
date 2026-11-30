@@ -1,0 +1,17 @@
+[build]
+  command = "npm run build"
+  publish = "dist/guestpass/browser"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["mongodb"]
+
+# Angular is a single-page app: send every non-file route to index.html.
+# (The /api/* function is matched before this rule.)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
