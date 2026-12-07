@@ -13,6 +13,7 @@ import { AuthService } from '../core/auth.service';
         <a routerLink="/admin/visits" routerLinkActive="active">Visits</a>
         <a routerLink="/admin/devices" routerLinkActive="active">Gates &amp; devices</a>
         @if (auth.isSuper()) {
+          <a routerLink="/admin/bulk" routerLinkActive="active">Bulk upload</a>
           <a routerLink="/admin/admins" routerLinkActive="active">Admins</a>
           <a routerLink="/admin/settings" routerLinkActive="active">Settings</a>
         }

@@ -16,6 +16,9 @@ const env = (k: string) => (globalThis as any).Netlify?.env?.get(k) ?? process.e
 const DUPLICATE_WINDOW_MS = 30_000; // ignore repeat scans within 30 s (page refresh / double scan)
 const TOKEN_TTL_S = 7 * 24 * 3600;
 const DEFAULT_TZ = 'Asia/Kolkata';
+const DEFAULT_COUNTRY_CODE = '91';
+const DEFAULT_MESSAGE = 'Hello {name}, your visitor pass for {date} ({guests}): {link}\nShow the QR from this link at each gate.';
+const MAX_BULK_ROWS = 500;
 const PAIRING_TTL_MS = 10 * 60_000; // pairing code / QR valid for 10 minutes
 const UNLOCK_IDLE_MS = 30 * 60_000; // PIN unlock lasts 30 min after the last scan
 const PIN_MAX_FAILS = 5;
@@ -88,6 +91,23 @@ interface VisitDoc {
   createdAt: Date;
   createdBy: { id: string; name: string; username: string };
   scans: Scan[];
+  batchId?: string;
+  send?: SendInfo;
+}
+interface SendInfo {
+  status: 'pending' | 'sent' | 'failed';
+  at?: Date;
+  by?: string;
+  method?: 'auto' | 'manual';
+  error?: string;
+}
+interface BatchDoc {
+  _id: ObjectId;
+  fileName: string;
+  createdAt: Date;
+  createdBy: { name: string; username: string };
+  imported: number;
+  skipped: number;
 }
 interface SettingsDoc {
   _id: 'global';
@@ -97,6 +117,12 @@ interface SettingsDoc {
   pinEnabled?: boolean;
   pinHash?: string | null;
   pinVersion?: number;
+  countryCode?: string;
+  messageTemplate?: string;
+  sendDelayMin?: number;
+  sendDelayMax?: number;
+  dailySendLimit?: number | null;
+  stopAfterFailures?: number;
   updatedAt?: Date;
   updatedBy?: string;
 }
@@ -118,6 +144,8 @@ function getDb(): Promise<Db> {
           db.collection('visits').createIndex({ date: 1, createdAt: 1 }),
           db.collection('visits').createIndex({ name: 1 }),
           db.collection('devices').createIndex({ tokenHash: 1 }, { unique: true }),
+          db.collection('visits').createIndex({ phone: 1, date: 1 }),
+          db.collection('visits').createIndex({ batchId: 1 }),
         ]);
         await ensureSuperAdmin(db);
         return db;
@@ -137,6 +165,7 @@ const counters = (db: Db) => db.collection<{ _id: string; seq: number }>('counte
 const devices = (db: Db) => db.collection<DeviceDoc>('devices');
 const pairings = (db: Db) => db.collection<PairingDoc>('pairings');
 const gates = (db: Db) => db.collection<GateDoc>('gates');
+const batches = (db: Db) => db.collection<BatchDoc>('batches');
 
 async function allGates(db: Db): Promise<GateDoc[]> {
   return gates(db).find().sort({ order: 1, name: 1 }).toArray();
@@ -172,7 +201,12 @@ async function ensureSuperAdmin(db: Db) {
 
 async function getSettings(db: Db): Promise<SettingsDoc> {
   const s = await settingsCol(db).findOne({ _id: 'global' });
-  return { _id: 'global', maxScans: null, validityHours: null, timezone: DEFAULT_TZ, pinEnabled: false, pinHash: null, pinVersion: 0, ...(s ?? {}) };
+  return {
+    _id: 'global', maxScans: null, validityHours: null, timezone: DEFAULT_TZ, pinEnabled: false, pinHash: null, pinVersion: 0,
+    countryCode: DEFAULT_COUNTRY_CODE, messageTemplate: DEFAULT_MESSAGE, sendDelayMin: 20, sendDelayMax: 60,
+    dailySendLimit: 100, stopAfterFailures: 3,
+    ...(s ?? {}),
+  };
 }
 
 /* ---------------------------- crypto ------------------------------ */
@@ -287,11 +321,49 @@ async function requireUser(db: Db, req: Request, role?: Role): Promise<UserDoc> 
   return user;
 }
 
+/** Digits only, with the default country code added when the number has none. '' if blank; null if invalid. */
+function normalizePhone(raw: unknown, cc: string): string | null {
+  let t = String(raw ?? '').trim();
+  if (!t) return '';
+  const plus = t.startsWith('+');
+  t = t.replace(/\D/g, '');
+  if (!t) return null;
+  if (!plus && t.startsWith('00')) t = t.slice(2);
+  else if (!plus && t.startsWith('0') && t.length >= 9) t = cc + t.replace(/^0+/, '');
+  else if (!plus && t.length <= 10) t = cc + t;
+  return t.length >= 8 && t.length <= 15 ? t : null;
+}
+
+async function autoVisitorName(db: Db, date: string): Promise<string> {
+  const ctr = await counters(db).findOneAndUpdate(
+    { _id: `visitor:${date}` }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' },
+  );
+  return `Visitor(${ctr?.seq ?? 1})`;
+}
+
+function fmtLongDate(date: string): string {
+  return new Intl.DateTimeFormat('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
+    .format(new Date(`${date}T00:00:00Z`));
+}
+
+function buildMessage(tpl: string, v: Pick<VisitDoc, '_id' | 'name' | 'guests' | 'date'>, origin: string): string {
+  const vals: Record<string, string> = {
+    name: v.name, date: fmtLongDate(v.date), guests: `${v.guests} ${v.guests === 1 ? 'guest' : 'guests'}`, link: `${origin}/v/${v._id}`,
+  };
+  return tpl.replace(/\{(name|date|guests|link)\}/g, (_, k) => vals[k]);
+}
+
+/** Start of "today" in the settings timezone, as an instant. */
+function startOfToday(tz: string): Date {
+  return new Date(endOfDay(addDays(dateIn(tz), -1), tz));
+}
+
 function visitSummary(v: VisitDoc & { scanCount?: number }) {
   return {
     id: v._id, name: v.name, guests: v.guests, phone: v.phone, date: v.date,
     createdAt: v.createdAt, createdBy: v.createdBy,
     scanCount: v.scanCount ?? v.scans?.length ?? 0,
+    send: v.send ?? null,
   };
 }
 
@@ -557,6 +629,8 @@ async function route(req: Request): Promise<Response> {
       return json({
         validityHours: s.validityHours, timezone: s.timezone, today, tomorrow: addDays(today, 1),
         pinEnabled: !!s.pinEnabled, pinSet: !!s.pinHash,
+        countryCode: s.countryCode, messageTemplate: s.messageTemplate, sendDelayMin: s.sendDelayMin,
+        sendDelayMax: s.sendDelayMax, dailySendLimit: s.dailySendLimit, stopAfterFailures: s.stopAfterFailures,
       });
     }
     if (m === 'PUT') {
@@ -582,8 +656,35 @@ async function route(req: Request): Promise<Response> {
         doc.pinVersion = (current.pinVersion ?? 0) + 1; // every device must enter the new PIN
       }
       if (doc.pinEnabled && !doc.pinHash && !current.pinHash) throw new HttpError(400, 'Set a checkpoint PIN before turning it on');
+      // WhatsApp sending (fields left out keep their current value)
+      if (inp.countryCode !== undefined) {
+        const cc = String(inp.countryCode).replace(/\D/g, '');
+        if (!/^\d{1,4}$/.test(cc)) throw new HttpError(400, 'Country code must be 1 to 4 digits, e.g. 91');
+        doc.countryCode = cc;
+      }
+      if (inp.messageTemplate !== undefined) {
+        const t = String(inp.messageTemplate).trim();
+        if (!t.includes('{link}')) throw new HttpError(400, 'The message must include {link} so visitors get their QR');
+        if (t.length > 1000) throw new HttpError(400, 'The message is too long (max 1000 characters)');
+        doc.messageTemplate = t;
+      }
+      const intIn = (x: unknown, label: string, min: number, max: number) => {
+        const n = Number(x);
+        if (!Number.isInteger(n) || n < min || n > max) throw new HttpError(400, `${label} must be a whole number from ${min} to ${max}`);
+        return n;
+      };
+      if (inp.sendDelayMin !== undefined) doc.sendDelayMin = intIn(inp.sendDelayMin, 'Minimum delay', 1, 600);
+      if (inp.sendDelayMax !== undefined) doc.sendDelayMax = intIn(inp.sendDelayMax, 'Maximum delay', 1, 600);
+      if ((doc.sendDelayMin ?? current.sendDelayMin!) > (doc.sendDelayMax ?? current.sendDelayMax!)) throw new HttpError(400, 'Minimum delay cannot be more than maximum delay');
+      if (inp.dailySendLimit !== undefined) doc.dailySendLimit = inp.dailySendLimit === null || inp.dailySendLimit === '' ? null : intIn(inp.dailySendLimit, 'Daily limit', 1, 10000);
+      if (inp.stopAfterFailures !== undefined) doc.stopAfterFailures = intIn(inp.stopAfterFailures, 'Stop after failures', 1, 50);
       await settingsCol(db).updateOne({ _id: 'global' }, { $set: doc }, { upsert: true });
-      return json({ validityHours: doc.validityHours, timezone, pinEnabled: doc.pinEnabled, pinSet: !!(doc.pinHash || current.pinHash) });
+      const s2 = await getSettings(db);
+      return json({
+        validityHours: s2.validityHours, timezone: s2.timezone, pinEnabled: !!s2.pinEnabled, pinSet: !!s2.pinHash,
+        countryCode: s2.countryCode, messageTemplate: s2.messageTemplate, sendDelayMin: s2.sendDelayMin,
+        sendDelayMax: s2.sendDelayMax, dailySendLimit: s2.dailySendLimit, stopAfterFailures: s2.stopAfterFailures,
+      });
     }
   }
 
@@ -719,6 +820,129 @@ async function route(req: Request): Promise<Response> {
     }
   }
 
+  /* ---- public: the visitor's own pass card (no scan is recorded) ---- */
+  if (a === 'pass' && b && m === 'GET') {
+    const v = await visits(db).findOne({ _id: b }, { projection: { name: 1, guests: 1, date: 1 } });
+    if (!v) throw new HttpError(404, 'This pass link is not valid');
+    return json({ id: v._id, name: v.name, guests: v.guests, date: v.date });
+  }
+
+  /* ---- bulk upload (super admin only) ---- */
+  if (a === 'bulk' && m === 'POST') {
+    const me = await requireUser(db, req, 'superadmin');
+    const s = await getSettings(db);
+    const today = dateIn(s.timezone);
+    const inp = await body(req);
+    const rows: any[] = Array.isArray(inp.rows) ? inp.rows : [];
+    if (!rows.length) throw new HttpError(400, 'The sheet has no rows');
+    if (rows.length > MAX_BULK_ROWS) throw new HttpError(400, `Upload at most ${MAX_BULK_ROWS} rows at a time`);
+    const dryRun = !!inp.dryRun;
+    const cc = s.countryCode || DEFAULT_COUNTRY_CODE;
+
+    // validate + normalize
+    const seen = new Set<string>();
+    const checked = rows.map((r, i) => {
+      const errors: string[] = [];
+      const name = String(r?.name ?? '').trim().slice(0, 100);
+      const phone = normalizePhone(r?.phone, cc);
+      if (phone === null) errors.push('Mobile number looks wrong');
+      const gRaw = String(r?.guests ?? '').trim();
+      const guests = gRaw === '' ? 1 : Number(gRaw);
+      if (!Number.isInteger(guests) || guests < 1 || guests > 500) errors.push('Guests must be a whole number from 1 to 500');
+      const date = isDate(r?.date) ? r.date : '';
+      if (!date) errors.push(r?.dateError || 'Date of visit is missing or not understood');
+      else if (date < today) errors.push('Date of visit is in the past');
+      let duplicate: string | null = null;
+      if (!errors.length && phone) {
+        const key = `${phone}|${date}`;
+        if (seen.has(key)) duplicate = 'Same mobile and date as an earlier row';
+        seen.add(key);
+      }
+      return { row: Number(r?.row) || i + 2, name, phone: phone ?? String(r?.phone ?? ''), guests, date, errors, duplicate };
+    });
+    // duplicates against existing passes
+    const keys = checked.filter((c) => !c.errors.length && !c.duplicate && c.phone);
+    if (keys.length) {
+      const existing = await visits(db)
+        .find({ $or: keys.map((c) => ({ phone: c.phone, date: c.date })) } as any, { projection: { phone: 1, date: 1 } })
+        .toArray();
+      const ex = new Set(existing.map((v) => `${v.phone}|${v.date}`));
+      for (const c of keys) if (ex.has(`${c.phone}|${c.date}`)) c.duplicate = 'A pass already exists for this mobile and date';
+    }
+    const status = (c: (typeof checked)[number]) => (c.errors.length ? 'error' : c.duplicate ? 'duplicate' : 'ok');
+    const result = checked.map((c) => ({ ...c, status: status(c) }));
+    if (dryRun) return json({ rows: result });
+
+    const ok = result.filter((c) => c.status === 'ok');
+    if (!ok.length) throw new HttpError(400, 'No valid rows to import');
+    const batch: BatchDoc = {
+      _id: new ObjectId(), fileName: String(inp.fileName || 'upload').slice(0, 120), createdAt: new Date(),
+      createdBy: { name: me.name, username: me.username }, imported: ok.length, skipped: result.length - ok.length,
+    };
+    const docs: VisitDoc[] = [];
+    for (const c of ok) {
+      const autoName = !c.name;
+      docs.push({
+        _id: randomBytes(16).toString('base64url'),
+        name: c.name || (await autoVisitorName(db, c.date)), autoName,
+        guests: c.guests, phone: c.phone, date: c.date, createdAt: new Date(),
+        createdBy: { id: me._id.toHexString(), name: me.name, username: me.username },
+        scans: [], batchId: batch._id.toHexString(),
+        ...(c.phone ? { send: { status: 'pending' as const } } : {}),
+      });
+    }
+    await visits(db).insertMany(docs);
+    await batches(db).insertOne(batch);
+    return json({ batchId: batch._id.toHexString(), imported: batch.imported, skipped: batch.skipped }, 201);
+  }
+
+  /* ---- upload history + send queue (super admin only) ---- */
+  if (a === 'batches') {
+    await requireUser(db, req, 'superadmin');
+    const s = await getSettings(db);
+    if (!b && m === 'GET') {
+      const list = await batches(db).find().sort({ createdAt: -1 }).limit(100).toArray();
+      const out = [];
+      for (const bt of list) {
+        const vs = await visits(db).find({ batchId: bt._id.toHexString() }, { projection: { send: 1 } }).toArray();
+        const count = (st: string) => vs.filter((v) => v.send?.status === st).length;
+        out.push({
+          id: bt._id.toHexString(), fileName: bt.fileName, createdAt: bt.createdAt, createdBy: bt.createdBy,
+          imported: bt.imported, skipped: bt.skipped, pending: count('pending'), sent: count('sent'), failed: count('failed'),
+        });
+      }
+      return json(out);
+    }
+    if (b && ObjectId.isValid(b) && m === 'GET') {
+      const bt = await batches(db).findOne({ _id: new ObjectId(b) });
+      if (!bt) throw new HttpError(404, 'Upload not found');
+      const origin = new URL(req.url).origin;
+      const vs = await visits(db).find({ batchId: b }).sort({ createdAt: 1 }).toArray();
+      const sentToday = (await visits(db).find({ 'send.status': 'sent', 'send.method': 'auto', 'send.at': { $gte: startOfToday(s.timezone) } } as any, { projection: { _id: 1 } }).toArray()).length;
+      return json({
+        batch: { id: b, fileName: bt.fileName, createdAt: bt.createdAt, createdBy: bt.createdBy, imported: bt.imported, skipped: bt.skipped },
+        items: vs.map((v) => ({ ...visitSummary(v), message: buildMessage(s.messageTemplate || DEFAULT_MESSAGE, v, origin) })),
+        sending: { delayMin: s.sendDelayMin, delayMax: s.sendDelayMax, dailyLimit: s.dailySendLimit, stopAfterFailures: s.stopAfterFailures, sentToday },
+      });
+    }
+  }
+
+  /* ---- record a WhatsApp send result (super admin only) ---- */
+  if (a === 'visits' && b && c === 'send' && m === 'PUT') {
+    const me = await requireUser(db, req, 'superadmin');
+    const inp = await body(req);
+    const st = String(inp.status);
+    if (!['pending', 'sent', 'failed'].includes(st)) throw new HttpError(400, 'Unknown status');
+    const send: SendInfo = st === 'pending' ? { status: 'pending' } : {
+      status: st as SendInfo['status'], at: new Date(), by: me.username,
+      method: inp.method === 'auto' ? 'auto' : 'manual',
+      ...(st === 'failed' ? { error: String(inp.error || 'Failed').slice(0, 200) } : {}),
+    };
+    const r = await visits(db).findOneAndUpdate({ _id: b }, { $set: { send } }, { returnDocument: 'after' });
+    if (!r) throw new HttpError(404, 'Visit not found');
+    return json({ send });
+  }
+
   /* ---- visits ---- */
   if (a === 'visits') {
     const me = await requireUser(db, req);
@@ -732,14 +956,12 @@ async function route(req: Request): Promise<Response> {
       if (date < today) throw new HttpError(400, 'Date of visit cannot be in the past');
       const guests = inp.guests === '' || inp.guests == null ? 1 : Number(inp.guests);
       if (!Number.isInteger(guests) || guests < 1 || guests > 500) throw new HttpError(400, 'Number of guests must be between 1 and 500');
-      const phone = String(inp.phone || '').replace(/[^\d+]/g, '');
+      const phone = normalizePhone(inp.phone, s.countryCode || DEFAULT_COUNTRY_CODE);
+      if (phone === null) throw new HttpError(400, 'Mobile number looks wrong');
       let name = String(inp.name || '').trim().slice(0, 100);
       let autoName = false;
       if (!name) {
-        const ctr = await counters(db).findOneAndUpdate(
-          { _id: `visitor:${date}` }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' },
-        );
-        name = `Visitor(${ctr?.seq ?? 1})`;
+        name = await autoVisitorName(db, date);
         autoName = true;
       }
       const doc: VisitDoc = {
@@ -759,7 +981,7 @@ async function route(req: Request): Promise<Response> {
       const nameF = (url.searchParams.get('name') || '').trim();
       const q: any = {};
       if (nameF) q.name = { $regex: escapeRegex(nameF), $options: 'i' };
-      const proj = { name: 1, guests: 1, phone: 1, date: 1, createdAt: 1, createdBy: 1, scanCount: { $size: '$scans' } };
+      const proj = { name: 1, guests: 1, phone: 1, date: 1, createdAt: 1, createdBy: 1, send: 1, scanCount: { $size: '$scans' } };
 
       if (scope === 'archive') {
         q.date = { $lt: today };

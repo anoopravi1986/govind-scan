@@ -18,6 +18,39 @@ export interface Settings {
   tomorrow: string;
   pinEnabled: boolean;
   pinSet: boolean;
+  countryCode: string;
+  messageTemplate: string;
+  sendDelayMin: number;
+  sendDelayMax: number;
+  dailySendLimit: number | null;
+  stopAfterFailures: number;
+}
+
+export interface SendInfo {
+  status: 'pending' | 'sent' | 'failed';
+  at?: string;
+  by?: string;
+  method?: 'auto' | 'manual';
+  error?: string;
+}
+
+export interface BulkRowIn { row: number; name: string; phone: string; guests: string; date: string; dateError?: string }
+export interface BulkRowOut {
+  row: number; name: string; phone: string; guests: number; date: string;
+  errors: string[]; duplicate: string | null; status: 'ok' | 'error' | 'duplicate';
+}
+
+export interface BatchSummary {
+  id: string; fileName: string; createdAt: string; createdBy: { name: string; username: string };
+  imported: number; skipped: number; pending: number; sent: number; failed: number;
+}
+
+export interface BatchItem extends Visit { message: string }
+
+export interface BatchDetail {
+  batch: { id: string; fileName: string; createdAt: string; createdBy: { name: string; username: string }; imported: number; skipped: number };
+  items: BatchItem[];
+  sending: { delayMin: number; delayMax: number; dailyLimit: number | null; stopAfterFailures: number; sentToday: number };
 }
 
 export interface Device {
@@ -50,6 +83,7 @@ export interface Visit {
   createdAt: string;
   createdBy: { id: string; name: string; username: string };
   scanCount: number;
+  send: SendInfo | null;
 }
 
 export interface ScanRow { n: number; at: string; gate: string | null; order: number | null; device: string | null; by: string | null }

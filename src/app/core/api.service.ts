@@ -1,7 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
-import { Device, Gate, PassView, Settings, User, Visit, VisitDetail } from './models';
+import { BatchDetail, BatchSummary, BulkRowIn, BulkRowOut, Device, Gate, PassView, SendInfo, Settings, User, Visit, VisitDetail } from './models';
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
@@ -9,7 +9,7 @@ export class ApiService {
   private p = <T>(o: any) => firstValueFrom<T>(o);
 
   settings() { return this.p<Settings>(this.http.get('/api/settings')); }
-  saveSettings(s: { validityHours: number | null; timezone: string; pinEnabled: boolean; pin?: string }) {
+  saveSettings(s: Partial<Settings> & { validityHours: number | null; timezone: string; pinEnabled: boolean; pin?: string }) {
     return this.p<Settings>(this.http.put('/api/settings', s));
   }
 
@@ -49,6 +49,19 @@ export class ApiService {
   createGate(g: { name: string; order: number }) { return this.p<Gate>(this.http.post('/api/gates', g)); }
   updateGate(id: string, g: { name: string; order: number }) { return this.p<Gate>(this.http.put(`/api/gates/${id}`, g)); }
   deleteGate(id: string) { return this.p(this.http.delete(`/api/gates/${id}`)); }
+
+  bulkCheck(rows: BulkRowIn[]) { return this.p<{ rows: BulkRowOut[] }>(this.http.post('/api/bulk', { rows, dryRun: true })); }
+  bulkImport(rows: BulkRowIn[], fileName: string) {
+    return this.p<{ batchId: string; imported: number; skipped: number }>(this.http.post('/api/bulk', { rows, fileName }));
+  }
+  batches() { return this.p<BatchSummary[]>(this.http.get('/api/batches')); }
+  batch(id: string) { return this.p<BatchDetail>(this.http.get(`/api/batches/${id}`)); }
+  setSend(visitId: string, status: SendInfo['status'], method: 'auto' | 'manual' = 'manual', error?: string) {
+    return this.p<{ send: SendInfo }>(this.http.put(`/api/visits/${encodeURIComponent(visitId)}/send`, { status, method, error }));
+  }
+  publicPass(id: string) {
+    return this.p<{ id: string; name: string; guests: number; date: string }>(this.http.get(`/api/pass/${encodeURIComponent(id)}`));
+  }
 
   scan(token: string) { return this.p<PassView>(this.http.post(`/api/scan/${encodeURIComponent(token)}`, {})); }
   viewPass(token: string) { return this.p<PassView>(this.http.get(`/api/scan/${encodeURIComponent(token)}`)); }

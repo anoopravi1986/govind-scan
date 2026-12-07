@@ -53,6 +53,7 @@
               "src/styles.css"
             ],
             "allowedCommonJsDependencies": [
+              "papaparse",
               "qrcode"
             ]
           },

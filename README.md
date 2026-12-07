@@ -13,6 +13,8 @@ Visitor QR pass system: Angular front end + a Netlify Function API backed by Mon
 | `/admin/visits/archive` | Past visits (move here automatically once the date passes) |
 | `/admin/devices` | Admins & super admin: manage gates (name + order); pair devices to a gate, edit, remove, unblock |
 | `/pair?code=…` | Opened by a pairing QR to authorize a device |
+| `/admin/bulk` | Super admin only: upload a visitor sheet (Excel/CSV), preview, import; upload history |
+| `/admin/bulk/<id>` | Super admin only: send queue – manual "Send" per visitor, or Auto-send through the Chrome extension |
 | `/admin/admins` | Super admin only: add / remove admins, reset passwords |
 | `/admin/settings` | Super admin only: validity hours, timezone, checkpoint PIN |
 | `netlify/functions/api.mts` | The whole API, served at `/api/*` |
@@ -35,6 +37,18 @@ Visitor QR pass system: Angular front end + a Netlify Function API backed by Mon
 - A paired, unlocked device records the scan immediately if the pass is due at its gate. Each scan stores the gate, device and assigned person.
 - Anyone else opening a pass link (e.g. the guest with their own camera) sees only a neutral "Visitor pass" page; nothing is recorded.
 
+## Bulk upload & WhatsApp sending (super admin)
+
+- **Sheet:** columns *Name, Mobile, Total guests, Date of visit* (any order; a template is on the page). Only the date is required.
+  Mobile numbers without a country code get the default from Settings (91). Dates: Excel dates, `30-11-2026`, `2026-11-30`, `30 Nov 2026`.
+  Max 500 rows per upload. Rows with errors, past dates or duplicates (same mobile + date as an existing pass or an earlier row) are skipped.
+- **Message:** set in Settings → WhatsApp sending, with `{name}`, `{date}`, `{guests}` and `{link}` (required). The link opens the
+  visitor's own QR pass card (with *Save image*); opening it never records a scan.
+- **Send queue:** "Send" opens the chat with the message typed in (WhatsApp Web on computers, the app on phones) and marks it sent.
+- **Auto-send:** needs the bundled Chrome extension (`/extension`, downloadable from the send queue page). Random delay between
+  messages, daily limit and pause-after-failures are in Settings. WhatsApp does not allow automated sending; the sending number
+  can be restricted, so use a dedicated number and sensible limits.
+
 ## Environment variables (set in Netlify → Site configuration → Environment variables)
 
 | Name | Required | Notes |
@@ -47,7 +61,7 @@ Visitor QR pass system: Angular front end + a Netlify Function API backed by Mon
 
 If you use MongoDB Atlas, allow access from anywhere (`0.0.0.0/0`) in Network Access, because Netlify Functions don't have fixed IPs.
 
-Collections are created automatically: `users`, `visits`, `settings`, `counters`, `gates`, `devices`, `pairings`.
+Collections are created automatically: `users`, `visits`, `settings`, `counters`, `gates`, `devices`, `pairings`, `batches`.
 
 ## Deploy to Netlify
 

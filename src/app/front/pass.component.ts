@@ -1,6 +1,7 @@
 import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { DeviceService } from '../core/device.service';
+import { renderPassCard } from '../core/pass-card';
 import { Location } from '@angular/common';
 import { ApiService } from '../core/api.service';
 import { PassStep, PassView } from '../core/models';
@@ -14,11 +15,21 @@ import { errorMessage, fmtDate, fmtDateTime, fmtDuration, fmtTime } from '../cor
   template: `
     <main class="front">
       @if (publicView()) {
-        <section class="card center public-pass">
-          <svg viewBox="0 0 24 24" width="56" height="56" aria-hidden="true"><path fill="currentColor" d="M3 3h6v6H3V3Zm2 2v2h2V5H5Zm10-2h6v6h-6V3Zm2 2v2h2V5h-2ZM3 15h6v6H3v-6Zm2 2v2h2v-2H5Zm8-4h2v2h-2v-2Zm2 2h2v2h-2v-2Zm2-2h2v2h-2v-2Zm0 4h4v2h-2v2h-2v-4Zm-4 2h2v2h-2v-2Zm0-6h2v2h-2v-2Z"/></svg>
-          <h1>Visitor pass</h1>
-          <p class="muted">Please show this QR code at each gate, in order. Only authorized gate devices can scan it.</p>
-        </section>
+        @if (card(); as c) {
+          <section class="card center public-pass">
+            <h1>Your visitor pass</h1>
+            <p class="muted">Show this QR code at each gate, in order.</p>
+            @if (cardImg()) { <img [src]="cardImg()" alt="Visitor pass QR code" class="pass-img big" /> }
+            <div class="pass-actions">
+              <button class="btn primary" (click)="saveCard()" [disabled]="!cardImg()">Save image</button>
+            </div>
+            <p class="muted small">Tip: save the image or keep this link handy. Brightness up at the gate helps the scan.</p>
+          </section>
+        } @else if (cardError()) {
+          <div class="banner bad"><strong>Invalid link</strong><span>{{ cardError() }}</span></div>
+        } @else {
+          <div class="card center"><p class="muted">Loading your pass…</p></div>
+        }
       } @else if (loading()) {
         <div class="card center"><p class="muted">Checking pass…</p></div>
       } @else if (error()) {
@@ -78,6 +89,10 @@ export class PassComponent implements OnDestroy {
   private router = inject(Router);
   private dev = inject(DeviceService);
   publicView = signal(false);
+  card = signal<{ id: string; name: string; guests: number; date: string } | null>(null);
+  cardImg = signal('');
+  cardError = signal('');
+  private cardBlob: Blob | null = null;
   fmtDate = fmtDate;
   fmtDateTime = fmtDateTime;
   fmtTime = fmtTime;
@@ -132,11 +147,35 @@ export class PassComponent implements OnDestroy {
     const viewOnly = this.route.snapshot.queryParamMap.get('view') === '1';
     // Not a paired checkpoint device: show a neutral page, record nothing.
     if (!this.dev.hasToken) {
-      this.publicView.set(true);
-      this.loading.set(false);
+      this.showPublic();
       return;
     }
     this.load(viewOnly);
+  }
+
+  /** Not a gate device: show the visitor their own QR card. Nothing is recorded. */
+  private async showPublic() {
+    this.publicView.set(true);
+    this.loading.set(false);
+    try {
+      const c = await this.api.publicPass(this.token);
+      this.card.set(c);
+      const r = await renderPassCard(c);
+      this.cardBlob = r.blob;
+      this.cardImg.set(r.dataUrl);
+    } catch (e) {
+      this.cardError.set(errorMessage(e));
+    }
+  }
+
+  saveCard() {
+    const c = this.card();
+    if (!this.cardBlob || !c) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(this.cardBlob);
+    a.download = `visitor-pass-${c.name.replace(/[^\w-]+/g, '_')}-${c.date}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
 
   private set(p: PassView) {
@@ -156,7 +195,7 @@ export class PassComponent implements OnDestroy {
       const code = e?.error?.code;
       if (code === 'device_unpaired') {
         this.dev.forget();
-        this.publicView.set(true);
+        this.showPublic();
       } else if (code === 'pin_required' || code === 'pin_locked_out' || code === 'device_no_gate') {
         this.router.navigate(['/'], { queryParams: { next: `/v/${this.token}` }, replaceUrl: true });
         return;

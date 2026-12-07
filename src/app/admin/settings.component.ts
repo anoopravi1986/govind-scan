@@ -14,7 +14,7 @@ import { errorMessage } from '../core/format';
       <p class="muted">These apply to every visitor pass. Leave a field blank for no limit.</p>
 
       <p class="note">Scans per pass are set by your gates: a pass is scanned once at each gate step, in order.
-        Manage gates on the <a routerLink="/admin/devices">Devices</a> page.</p>
+        Manage gates on the <a routerLink="/admin/devices">Gates &amp; devices</a> page.</p>
 
       <label>Validity after first scan (hours)
         <input name="hours" type="number" min="0.1" step="0.1" inputmode="decimal" [(ngModel)]="validityHours" placeholder="No limit" />
@@ -42,6 +42,33 @@ import { errorMessage } from '../core/format';
         <small class="muted">Changing the PIN locks every device until the new PIN is entered.</small>
       </label>
 
+      <h2 class="mt">WhatsApp sending</h2>
+      <p class="muted">Used by Bulk upload and its send queue.</p>
+      <label>Default country code
+        <input name="cc" inputmode="numeric" maxlength="4" [(ngModel)]="countryCode" placeholder="91" />
+        <small class="muted">Added to mobile numbers written without one (e.g. 9876543210 → +91 9876543210). Numbers starting with + or 00 are kept as they are.</small>
+      </label>
+      <label>Message
+        <textarea name="msg" rows="4" [(ngModel)]="messageTemplate"></textarea>
+        <small class="muted">Use {{ '{' }}name{{ '}' }}, {{ '{' }}date{{ '}' }} (e.g. Tue, 8 Dec 2026), {{ '{' }}guests{{ '}' }} (e.g. 3 guests) and {{ '{' }}link{{ '}' }} (required: the visitor's QR pass link).</small>
+      </label>
+      <div class="grid3">
+        <label>Delay from (seconds)
+          <input name="dmin" type="number" min="1" max="600" [(ngModel)]="sendDelayMin" />
+        </label>
+        <label>Delay to (seconds)
+          <input name="dmax" type="number" min="1" max="600" [(ngModel)]="sendDelayMax" />
+        </label>
+        <label>Daily auto-send limit
+          <input name="dlimit" type="number" min="1" [(ngModel)]="dailySendLimit" placeholder="No limit" />
+        </label>
+      </div>
+      <label>Pause auto-send after this many failures in a row
+        <input name="fails" type="number" min="1" max="50" [(ngModel)]="stopAfterFailures" />
+      </label>
+      <p class="note">Auto-send uses WhatsApp Web through our own extension. WhatsApp does not allow automated sending, so the sending number
+        can be restricted or banned. Longer delays and a daily limit lower that risk, especially for a new number.</p>
+
       @if (error()) { <p class="error">{{ error() }}</p> }
       @if (saved()) { <p class="ok">Saved.</p> }
       <button class="btn primary" [disabled]="busy()">Save settings</button>
@@ -65,6 +92,12 @@ export class SettingsComponent {
   pinEnabled = signal(false);
   pinSet = signal(false);
   pin = signal('');
+  countryCode = signal('91');
+  messageTemplate = signal('');
+  sendDelayMin = signal<number | null>(20);
+  sendDelayMax = signal<number | null>(60);
+  dailySendLimit = signal<number | null>(100);
+  stopAfterFailures = signal<number | null>(3);
   zones: string[] = (Intl as any).supportedValuesOf?.('timeZone') ?? ['Asia/Kolkata', 'Asia/Kuwait', 'UTC'];
   error = signal('');
   saved = signal(false);
@@ -80,6 +113,12 @@ export class SettingsComponent {
       this.timezone.set(s.timezone);
       this.pinEnabled.set(s.pinEnabled);
       this.pinSet.set(s.pinSet);
+      this.countryCode.set(s.countryCode);
+      this.messageTemplate.set(s.messageTemplate);
+      this.sendDelayMin.set(s.sendDelayMin);
+      this.sendDelayMax.set(s.sendDelayMax);
+      this.dailySendLimit.set(s.dailySendLimit);
+      this.stopAfterFailures.set(s.stopAfterFailures);
     }).catch((e) => this.error.set(errorMessage(e)));
   }
 
@@ -92,6 +131,9 @@ export class SettingsComponent {
       const r = await this.api.saveSettings({
         validityHours: blank(this.validityHours()), timezone: this.timezone(),
         pinEnabled: this.pinEnabled(), pin: this.pin() || undefined,
+        countryCode: String(this.countryCode() ?? ''), messageTemplate: this.messageTemplate(),
+        sendDelayMin: Number(this.sendDelayMin()), sendDelayMax: Number(this.sendDelayMax()),
+        dailySendLimit: blank(this.dailySendLimit()), stopAfterFailures: Number(this.stopAfterFailures()),
       });
       this.pinSet.set(r.pinSet);
       this.pin.set('');

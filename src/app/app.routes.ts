@@ -15,6 +15,8 @@ export const routes: Routes = [
       { path: 'visits', loadComponent: () => import('./admin/visits.component').then((m) => m.VisitsComponent), title: 'Visits' },
       { path: 'visits/archive', loadComponent: () => import('./admin/archive.component').then((m) => m.ArchiveComponent), title: 'Archive' },
       { path: 'devices', loadComponent: () => import('./admin/devices.component').then((m) => m.DevicesComponent), title: 'Devices' },
+      { path: 'bulk', canActivate: [superGuard], loadComponent: () => import('./admin/bulk.component').then((m) => m.BulkComponent), title: 'Bulk upload' },
+      { path: 'bulk/:id', canActivate: [superGuard], loadComponent: () => import('./admin/batch.component').then((m) => m.BatchComponent), title: 'Send passes' },
       { path: 'admins', canActivate: [superGuard], loadComponent: () => import('./admin/admins.component').then((m) => m.AdminsComponent), title: 'Admins' },
       { path: 'settings', canActivate: [superGuard], loadComponent: () => import('./admin/settings.component').then((m) => m.SettingsComponent), title: 'Settings' },
     ],
